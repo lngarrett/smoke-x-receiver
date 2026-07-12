@@ -3,6 +3,7 @@ idf_component_register(
          "app_improv.c"
          "app_lora.c"
          "app_mqtt.c"
+         "app_watchdog.c"
          "app_web_ui.c"
          "app_wifi.c"
          "improv.c"
