@@ -6,6 +6,7 @@
 #include <nvs_flash.h>
 #include "app_improv.h"
 #include "app_mqtt.h"
+#include "app_watchdog.h"
 #include "app_web_ui.h"
 #include "app_wifi.h"
 #include "app_display.h"
@@ -88,6 +89,7 @@ void app_main() {
     app_wifi_init();
     app_web_ui_start();
     app_improv_start();
+    app_watchdog_start();
 
 #if CONFIG_HELTEC_OLED
     if (app_display_init() == ESP_OK) {

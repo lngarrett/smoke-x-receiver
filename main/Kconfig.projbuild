@@ -12,6 +12,17 @@ menu "*** Smoke X Receiver HW/App Config ***"
         string
         default "/www"
 
+    config CONNECTIVITY_WATCHDOG_TIMEOUT_MIN
+        int "Restart after N minutes without an MQTT broker connection (0 = disabled)"
+        default 30
+        range 0 1440
+        help
+            Last-resort recovery for network wedge states that in-place
+            recovery doesn't cure: if the device is in STA mode with MQTT
+            enabled and has had no broker connection for this many minutes,
+            it restarts. Device configuration is stored in NVS, so a
+            restart is nondestructive. Set to 0 to disable.
+
     choice LORA_MODEM
         bool "LoRa Modem"
         default SX126x
