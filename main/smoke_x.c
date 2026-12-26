@@ -27,6 +27,32 @@
    360 * 4 * 2 bytes = 2.88 KB per unit (~23 KB total for 8 units). */
 #define MAX_HISTORY_RECORDS 360
 #define HISTORY_TEMP_DETACHED INT16_MIN
+#define RADIO_EVENT_RING_SIZE 32
+
+typedef enum {
+    SMOKE_X_RADIO_EV_TUNE = 0,
+    SMOKE_X_RADIO_EV_RX_DATA,
+    SMOKE_X_RADIO_EV_RX_SYNC,
+    SMOKE_X_RADIO_EV_TX_ACK,
+    SMOKE_X_RADIO_EV_RX_UNPAIRED,
+    SMOKE_X_RADIO_EV_RX_UNKNOWN,
+} smoke_x_radio_event_kind_t;
+
+typedef struct {
+    uint32_t seq;
+    int64_t ts_ms;
+    smoke_x_radio_event_kind_t kind;
+    uint32_t frequency;
+    uint32_t target_freq;
+    int16_t rssi;
+    int16_t snr_x10;
+    uint16_t size;
+    int8_t slot;
+    bool is_new;
+    char device_id[SMOKE_X_DEVICE_ID_LEN];
+    char label[SMOKE_X_DEVICE_NAME_LEN];
+    char detail[48];
+} smoke_x_radio_event_t;
 
 typedef struct {
     uint32_t magic;
@@ -42,6 +68,7 @@ typedef struct {
     bool has_data;
     int last_rssi;
     float last_snr;
+    uint32_t rx_count;
     int16_t history[4][MAX_HISTORY_RECORDS];
     uint16_t hist_head;
     uint16_t hist_count;
@@ -58,7 +85,80 @@ static size_t unit_count = 0;
 static smoke_x_sched_t sched;
 static char legacy_device_id[SMOKE_X_DEVICE_ID_LEN];
 
+static smoke_x_radio_event_t radio_events[RADIO_EVENT_RING_SIZE];
+static uint32_t radio_event_seq = 0;
+static uint32_t radio_hop_count = 0;
+static uint32_t radio_rx_count = 0;
+
 ESP_EVENT_DEFINE_BASE(SMOKE_X_EVENT);
+
+static const char *radio_event_kind_name(smoke_x_radio_event_kind_t kind) {
+    switch (kind) {
+        case SMOKE_X_RADIO_EV_TUNE:
+            return "tune";
+        case SMOKE_X_RADIO_EV_RX_DATA:
+            return "rx_data";
+        case SMOKE_X_RADIO_EV_RX_SYNC:
+            return "rx_sync";
+        case SMOKE_X_RADIO_EV_TX_ACK:
+            return "tx_ack";
+        case SMOKE_X_RADIO_EV_RX_UNPAIRED:
+            return "rx_unpaired";
+        default:
+            return "rx_unknown";
+    }
+}
+
+static void record_radio_event_locked(smoke_x_radio_event_kind_t kind,
+                                      uint32_t frequency, uint32_t target_freq,
+                                      int rssi, float snr, size_t size,
+                                      int slot, bool is_new,
+                                      const char *device_id, const char *label,
+                                      const char *detail) {
+    uint32_t seq = ++radio_event_seq;
+    smoke_x_radio_event_t *ev = &radio_events[seq % RADIO_EVENT_RING_SIZE];
+    memset(ev, 0, sizeof(*ev));
+    ev->seq = seq;
+    ev->ts_ms = esp_timer_get_time() / 1000LL;
+    ev->kind = kind;
+    ev->frequency = frequency;
+    ev->target_freq = target_freq;
+    ev->rssi = (int16_t)rssi;
+    ev->snr_x10 = (int16_t)lroundf(snr * 10.0f);
+    ev->size = (uint16_t)(size > 65535 ? 65535 : size);
+    ev->slot = (int8_t)slot;
+    ev->is_new = is_new;
+    if (device_id) {
+        strlcpy(ev->device_id, device_id, sizeof(ev->device_id));
+    }
+    if (label) {
+        strlcpy(ev->label, label, sizeof(ev->label));
+    }
+    if (detail) {
+        strlcpy(ev->detail, detail, sizeof(ev->detail));
+    }
+}
+
+static void format_probes_summary(const smoke_x_state_t *st,
+                                  unsigned int num_probes, char *out,
+                                  size_t out_len) {
+    out[0] = '\0';
+    size_t pos = 0;
+    unsigned int attached = 0;
+    const char *unit_sym = (st->units && strstr(st->units, "C")) ? "C" : "F";
+    for (unsigned int i = 0; i < num_probes && i < 4; i++) {
+        if (!st->probes[i].attached) continue;
+        int n = snprintf(out + pos, out_len - pos, "%s%.1f%s",
+                         attached ? " / " : "", st->probes[i].temp,
+                         attached == 0 ? unit_sym : "");
+        if (n < 0 || (size_t)n >= out_len - pos) break;
+        pos += (size_t)n;
+        attached++;
+    }
+    if (attached == 0) {
+        snprintf(out, out_len, "no probes");
+    }
+}
 
 static void wake_scheduler(void) {
     if (xSchedTask) {
@@ -237,8 +337,18 @@ static void handle_sync_msg(const char *msg) {
         return;
     }
 
+    int rssi = 0;
+    float snr = 0.0f;
+    app_lora_get_last_rx_signal(&rssi, &snr);
+    uint32_t rx_freq = smoke_x_get_active_frequency();
+
     bool should_ack = false;
     xSemaphoreTake(xSmokeXMutex, portMAX_DELAY);
+    radio_rx_count++;
+    record_radio_event_locked(SMOKE_X_RADIO_EV_RX_SYNC, rx_freq,
+                              parsed.frequency, rssi, snr, strlen(msg), -1,
+                              false, parsed.device_id, parsed.device_id,
+                              "SYNC beacon");
     if (sched.pair_state != SMOKE_X_PAIR_WAIT_DATA) {
         int existing = find_unit_locked(parsed.device_id);
         if (existing < 0 && unit_count >= SMOKE_X_MAX_DEVICES) {
@@ -273,6 +383,11 @@ static void handle_sync_msg(const char *msg) {
     ESP_LOGI(TAG, "Sending sync ACK on %u Hz: %s", parsed.frequency,
              tx_msg.msg);
     app_lora_start_tx(&tx_msg);
+    xSemaphoreTake(xSmokeXMutex, portMAX_DELAY);
+    record_radio_event_locked(SMOKE_X_RADIO_EV_TX_ACK, parsed.frequency, 0, 0,
+                              0.0f, strlen(response), -1, false,
+                              parsed.device_id, parsed.device_id, "SYNC ACK");
+    xSemaphoreGive(xSmokeXMutex);
     wake_scheduler();
     post_event(SMOKE_X_EVENT_SYNC, -1, parsed.device_id);
 }
@@ -332,6 +447,10 @@ static void handle_state_msg(const char *msg, unsigned int num_probes) {
         matched_slot = find_unit_locked(parsed.device_id);
     }
 
+    uint32_t rx_freq = smoke_x_get_active_frequency();
+    char summary[48];
+    format_probes_summary(&parsed, num_probes, summary, sizeof(summary));
+
     if (matched_slot >= 0) {
         smoke_x_unit_t *u = &units[matched_slot];
         if (u->config.num_probes != num_probes) {
@@ -346,9 +465,20 @@ static void handle_state_msg(const char *msg, unsigned int num_probes) {
         u->has_data = true;
         u->last_rssi = rssi;
         u->last_snr = snr;
+        u->rx_count++;
+        radio_rx_count++;
         record_history_locked(u);
         smoke_x_sched_on_rx(&sched, (size_t)matched_slot, now_us);
+        const char *lbl =
+            u->config.name[0] ? u->config.name : u->config.device_id;
+        record_radio_event_locked(SMOKE_X_RADIO_EV_RX_DATA, u->config.frequency,
+                                  0, rssi, snr, strlen(msg), matched_slot,
+                                  newly_paired, parsed.device_id, lbl, summary);
     } else {
+        radio_rx_count++;
+        record_radio_event_locked(SMOKE_X_RADIO_EV_RX_UNPAIRED, rx_freq, 0,
+                                  rssi, snr, strlen(msg), -1, false,
+                                  parsed.device_id, parsed.device_id, summary);
         ESP_LOGD(TAG, "Ignoring state packet from unpaired device_id=%s",
                  parsed.device_id);
     }
@@ -383,21 +513,62 @@ static void handle_rx(const char *msg) {
         case SMOKE_X_PARSER_NUM_COMMAS_X4:
             handle_state_msg(msg, 4);
             break;
-        default:
+        default: {
+            int rssi = 0;
+            float snr = 0.0f;
+            app_lora_get_last_rx_signal(&rssi, &snr);
+            uint32_t rx_freq = smoke_x_get_active_frequency();
+            size_t len = strlen(msg);
+            char preview[32];
+            size_t copy = len < sizeof(preview) - 1 ? len : sizeof(preview) - 1;
+            for (size_t i = 0; i < copy; i++) {
+                unsigned char c = (unsigned char)msg[i];
+                preview[i] = (c >= 32 && c < 127) ? (char)c : '.';
+            }
+            preview[copy] = '\0';
+            xSemaphoreTake(xSmokeXMutex, portMAX_DELAY);
+            radio_rx_count++;
+            record_radio_event_locked(SMOKE_X_RADIO_EV_RX_UNKNOWN, rx_freq, 0,
+                                      rssi, snr, len, -1, false, "", "RAW",
+                                      preview);
+            xSemaphoreGive(xSmokeXMutex);
             ESP_LOGE(TAG, "Received unrecognized message type: %s", msg);
             break;
+        }
     }
 }
 
 static void scheduler_task(void *pvParameter) {
     (void)pvParameter;
     ESP_LOGI(TAG, "Starting multi-unit LoRa scheduler task");
+    uint32_t prev_freq = 0;
+    smoke_x_sched_mode_t prev_mode = SMOKE_X_SCHED_MODE_IDLE;
     while (1) {
         int64_t now_us = esp_timer_get_time();
         smoke_x_sched_decision_t dec;
 
         xSemaphoreTake(xSmokeXMutex, portMAX_DELAY);
         dec = smoke_x_sched_step(&sched, now_us);
+        if (dec.target_freq != 0 &&
+            (dec.target_freq != prev_freq || dec.mode != prev_mode)) {
+            if (dec.target_freq != prev_freq) {
+                radio_hop_count++;
+            }
+            const char *lbl = "";
+            const char *dev_id = "";
+            if (dec.target_slot >= 0 && (size_t)dec.target_slot < unit_count) {
+                dev_id = units[dec.target_slot].config.device_id;
+                lbl = units[dec.target_slot].config.name[0]
+                          ? units[dec.target_slot].config.name
+                          : dev_id;
+            }
+            record_radio_event_locked(
+                SMOKE_X_RADIO_EV_TUNE, dec.target_freq, 0, 0, 0.0f, 0,
+                dec.target_slot, false, dev_id, lbl,
+                smoke_x_sched_mode_name(dec.mode));
+            prev_freq = dec.target_freq;
+            prev_mode = dec.mode;
+        }
         xSemaphoreGive(xSmokeXMutex);
 
         if (dec.pair_timed_out) {
@@ -722,6 +893,126 @@ char *smoke_x_get_data_json_alloc(const char *device_id) {
         cJSON *entry = cJSON_CreateObject();
         populate_unit_json_locked(entry, i, now_us);
         cJSON_AddItemToArray(devices, entry);
+    }
+
+    xSemaphoreGive(xSmokeXMutex);
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+char *smoke_x_get_radio_debug_json_alloc(uint32_t since_seq) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return NULL;
+
+    int64_t now_us = esp_timer_get_time();
+    uint32_t active_freq = smoke_x_get_active_frequency();
+
+    xSemaphoreTake(xSmokeXMutex, portMAX_DELAY);
+
+    cJSON_AddNumberToObject(root, "nowMs", (double)(now_us / 1000LL));
+    cJSON_AddNumberToObject(root, "seq", (double)radio_event_seq);
+    cJSON_AddNumberToObject(root, "activeFrequency", (double)active_freq);
+    cJSON_AddStringToObject(root, "mode", smoke_x_sched_mode_name(sched.mode));
+    cJSON_AddNumberToObject(root, "modeSlot", (double)sched.target_slot);
+    cJSON_AddNumberToObject(root, "hopCount", (double)radio_hop_count);
+    cJSON_AddNumberToObject(root, "rxCount", (double)radio_rx_count);
+    cJSON_AddBoolToObject(root, "isPairing",
+                          sched.pair_state != SMOKE_X_PAIR_IDLE);
+    cJSON_AddStringToObject(root, "pairPendingId", sched.pair_pending_id);
+    cJSON_AddNumberToObject(root, "pairPendingFreq",
+                            (double)sched.pair_pending_freq);
+    cJSON_AddNumberToObject(root, "bandMin", (double)SMOKE_X_RF_MIN);
+    cJSON_AddNumberToObject(root, "bandMax", (double)SMOKE_X_RF_MAX);
+    cJSON_AddNumberToObject(root, "x4SyncFreq",
+                            (double)SMOKE_X_SCHED_X4_SYNC_FREQ);
+    cJSON_AddNumberToObject(root, "x2SyncFreq",
+                            (double)SMOKE_X_SCHED_X2_SYNC_FREQ);
+    cJSON_AddNumberToObject(root, "leadMs",
+                            (double)(SMOKE_X_SCHED_LEAD_US / 1000LL));
+    cJSON_AddNumberToObject(root, "tailMs",
+                            (double)(SMOKE_X_SCHED_TAIL_US / 1000LL));
+
+    cJSON *u_arr = cJSON_AddArrayToObject(root, "units");
+    for (size_t i = 0; i < unit_count; i++) {
+        const smoke_x_unit_t *u = &units[i];
+        const smoke_x_sched_slot_t *sl = &sched.slots[i];
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "slot", (double)i);
+        cJSON_AddStringToObject(entry, "deviceId", u->config.device_id);
+        cJSON_AddStringToObject(entry, "name", u->config.name);
+        cJSON_AddStringToObject(entry, "deviceModel",
+                                u->config.num_probes == 2 ? "X2" : "X4");
+        cJSON_AddNumberToObject(entry, "frequency", (double)u->config.frequency);
+        cJSON_AddBoolToObject(entry, "locked", sl->locked);
+        cJSON_AddBoolToObject(entry, "hasData", u->has_data);
+        cJSON_AddNumberToObject(entry, "periodMs",
+                                (double)(sl->period_us / 1000LL));
+        cJSON_AddNumberToObject(
+            entry, "lastRxAgeMs",
+            sl->last_rx_us > 0 ? (double)((now_us - sl->last_rx_us) / 1000LL)
+                               : -1.0);
+        if (sl->locked && sl->next_rx_us > 0) {
+            cJSON_AddNumberToObject(
+                entry, "nextRxInMs",
+                (double)((sl->next_rx_us - now_us) / 1000LL));
+        } else {
+            cJSON_AddNullToObject(entry, "nextRxInMs");
+        }
+        cJSON_AddNumberToObject(entry, "rssi", (double)u->last_rssi);
+        cJSON_AddNumberToObject(entry, "snr", (double)u->last_snr);
+        cJSON_AddNumberToObject(entry, "rxCount", (double)u->rx_count);
+        cJSON_AddNumberToObject(entry, "misses", (double)sl->consecutive_misses);
+        cJSON_AddItemToArray(u_arr, entry);
+    }
+
+    cJSON *ev_arr = cJSON_AddArrayToObject(root, "events");
+    uint32_t latest = radio_event_seq;
+    if (since_seq > latest) {
+        /* Receiver rebooted since client's last poll; replay current ring. */
+        since_seq = 0;
+    }
+    uint32_t start = (latest > RADIO_EVENT_RING_SIZE)
+                         ? (latest - RADIO_EVENT_RING_SIZE + 1)
+                         : 1;
+    if (since_seq >= start) {
+        start = since_seq + 1;
+    }
+    for (uint32_t s = start; s <= latest; s++) {
+        const smoke_x_radio_event_t *ev =
+            &radio_events[s % RADIO_EVENT_RING_SIZE];
+        if (ev->seq != s) continue;
+        cJSON *obj = cJSON_CreateObject();
+        cJSON_AddNumberToObject(obj, "seq", (double)ev->seq);
+        cJSON_AddNumberToObject(obj, "tsMs", (double)ev->ts_ms);
+        cJSON_AddStringToObject(obj, "kind", radio_event_kind_name(ev->kind));
+        cJSON_AddNumberToObject(obj, "freq", (double)ev->frequency);
+        if (ev->target_freq) {
+            cJSON_AddNumberToObject(obj, "targetFreq", (double)ev->target_freq);
+        }
+        if (ev->kind != SMOKE_X_RADIO_EV_TUNE &&
+            ev->kind != SMOKE_X_RADIO_EV_TX_ACK) {
+            cJSON_AddNumberToObject(obj, "rssi", (double)ev->rssi);
+            cJSON_AddNumberToObject(obj, "snr", ev->snr_x10 / 10.0);
+            cJSON_AddNumberToObject(obj, "size", (double)ev->size);
+        }
+        if (ev->slot >= 0) {
+            cJSON_AddNumberToObject(obj, "slot", (double)ev->slot);
+        }
+        if (ev->is_new) {
+            cJSON_AddBoolToObject(obj, "isNew", true);
+        }
+        if (ev->device_id[0]) {
+            cJSON_AddStringToObject(obj, "deviceId", ev->device_id);
+        }
+        if (ev->label[0]) {
+            cJSON_AddStringToObject(obj, "label", ev->label);
+        }
+        if (ev->detail[0]) {
+            cJSON_AddStringToObject(obj, "detail", ev->detail);
+        }
+        cJSON_AddItemToArray(ev_arr, obj);
     }
 
     xSemaphoreGive(xSmokeXMutex);

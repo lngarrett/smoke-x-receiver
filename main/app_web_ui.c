@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 #include <fcntl.h>
@@ -124,7 +125,7 @@ static esp_err_t rest_common_get_handler(httpd_req_t *req) {
     strlcpy(filepath, rest_context->base_path, sizeof(filepath));
     if (!strcmp(req->uri, "/") || !strcmp(req->uri, "/wlan") ||
         !strcmp(req->uri, "/pairing") || !strcmp(req->uri, "/mqtt") ||
-        !strcmp(req->uri, "/lora")) {
+        !strcmp(req->uri, "/lora") || !strcmp(req->uri, "/radio")) {
         strlcat(filepath, "/index.html", sizeof(filepath));
     } else {
         strlcat(filepath, req->uri, sizeof(filepath));
@@ -320,6 +321,30 @@ static esp_err_t data_get_handler(httpd_req_t *req) {
     }
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                         "Unable to generate history");
+    return ESP_FAIL;
+}
+
+/* Handler for live radio tuner / packet debug telemetry */
+static esp_err_t radio_debug_get_handler(httpd_req_t *req) {
+    uint32_t since = 0;
+    char query[64] = {0};
+    char since_str[20] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "since", since_str, sizeof(since_str)) ==
+            ESP_OK) {
+        since = (uint32_t)strtoul(since_str, NULL, 10);
+    }
+
+    char *json_str = smoke_x_get_radio_debug_json_alloc(since);
+    if (json_str) {
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+        httpd_resp_sendstr(req, json_str);
+        free(json_str);
+        return ESP_OK;
+    }
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                        "Unable to generate radio debug telemetry");
     return ESP_FAIL;
 }
 
@@ -637,7 +662,7 @@ esp_err_t app_web_ui_start() {
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 20;
     config.stack_size = 8192;
     config.recv_wait_timeout = 15;
     config.send_wait_timeout = 15;
@@ -657,6 +682,12 @@ esp_err_t app_web_ui_start() {
                                           .handler = pairing_status_get_handler,
                                           .user_ctx = rest_context};
     httpd_register_uri_handler(server, &pairing_status_get_uri);
+
+    httpd_uri_t radio_debug_get_uri = {.uri = "/radio-debug",
+                                       .method = HTTP_GET,
+                                       .handler = radio_debug_get_handler,
+                                       .user_ctx = rest_context};
+    httpd_register_uri_handler(server, &radio_debug_get_uri);
 
     httpd_uri_t wifi_config_get_uri = {.uri = "/wlan-config",
                                        .method = HTTP_GET,

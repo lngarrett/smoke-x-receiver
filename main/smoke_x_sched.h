@@ -54,6 +54,16 @@ typedef enum {
     SMOKE_X_PAIR_WAIT_DATA,
 } smoke_x_pair_state_t;
 
+typedef enum {
+    SMOKE_X_SCHED_MODE_IDLE = 0,
+    SMOKE_X_SCHED_MODE_PAIR_SCAN,
+    SMOKE_X_SCHED_MODE_PAIR_WAIT,
+    SMOKE_X_SCHED_MODE_LOCKED_RX,
+    SMOKE_X_SCHED_MODE_BG_SYNC,
+    SMOKE_X_SCHED_MODE_ACQUIRE,
+    SMOKE_X_SCHED_MODE_PARK,
+} smoke_x_sched_mode_t;
+
 typedef struct {
     uint32_t frequency;
     bool locked;
@@ -69,6 +79,8 @@ typedef struct {
     size_t count;
 
     uint32_t current_freq;
+    smoke_x_sched_mode_t mode;
+    int target_slot;
     int64_t last_step_us;
     size_t acq_cursor;
 
@@ -92,7 +104,11 @@ typedef struct {
     uint32_t target_freq; /* 0 if nothing to tune */
     int64_t wake_in_us;   /* recommended sleep before next step */
     bool pair_timed_out;  /* true on the step that auto-ended pairing */
+    smoke_x_sched_mode_t mode;
+    int target_slot;      /* paired slot index, or -1 if none */
 } smoke_x_sched_decision_t;
+
+const char *smoke_x_sched_mode_name(smoke_x_sched_mode_t mode);
 
 void smoke_x_sched_init(smoke_x_sched_t *s);
 

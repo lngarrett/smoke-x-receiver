@@ -15,9 +15,30 @@ static bool is_sync_freq(uint32_t freq) {
            freq == SMOKE_X_SCHED_X2_SYNC_FREQ;
 }
 
+const char *smoke_x_sched_mode_name(smoke_x_sched_mode_t mode) {
+    switch (mode) {
+        case SMOKE_X_SCHED_MODE_PAIR_SCAN:
+            return "pair_scan";
+        case SMOKE_X_SCHED_MODE_PAIR_WAIT:
+            return "pair_wait";
+        case SMOKE_X_SCHED_MODE_LOCKED_RX:
+            return "locked_rx";
+        case SMOKE_X_SCHED_MODE_BG_SYNC:
+            return "bg_sync";
+        case SMOKE_X_SCHED_MODE_ACQUIRE:
+            return "acquire";
+        case SMOKE_X_SCHED_MODE_PARK:
+            return "park";
+        default:
+            return "idle";
+    }
+}
+
 void smoke_x_sched_init(smoke_x_sched_t *s) {
     if (!s) return;
     memset(s, 0, sizeof(*s));
+    s->mode = SMOKE_X_SCHED_MODE_IDLE;
+    s->target_slot = -1;
     s->bg_sync_enabled = true;
     s->bg_sync_freq = SMOKE_X_SCHED_X4_SYNC_FREQ;
     s->pair_state = SMOKE_X_PAIR_IDLE;
@@ -175,6 +196,8 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         .target_freq = 0,
         .wake_in_us = 1000000LL,
         .pair_timed_out = false,
+        .mode = SMOKE_X_SCHED_MODE_IDLE,
+        .target_slot = -1,
     };
     if (!s) return dec;
 
@@ -195,7 +218,11 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
             }
         } else {
             s->current_freq = s->pair_pending_freq;
+            s->mode = SMOKE_X_SCHED_MODE_PAIR_WAIT;
+            s->target_slot = -1;
             dec.target_freq = s->pair_pending_freq;
+            dec.mode = s->mode;
+            dec.target_slot = -1;
             int64_t rem = SMOKE_X_SCHED_PAIR_DATA_TIMEOUT_US -
                           (now_us - s->pair_started_us);
             dec.wake_in_us = rem < 1000000LL ? rem : 1000000LL;
@@ -219,7 +246,11 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
                 s->pair_last_toggle_us = now_us;
             }
             s->current_freq = s->pair_scan_freq;
+            s->mode = SMOKE_X_SCHED_MODE_PAIR_SCAN;
+            s->target_slot = -1;
             dec.target_freq = s->pair_scan_freq;
+            dec.mode = s->mode;
+            dec.target_slot = -1;
             int64_t next_toggle = SMOKE_X_SCHED_SYNC_STEP_US -
                                   (now_us - s->pair_last_toggle_us);
             if (next_toggle < 100000LL) next_toggle = 100000LL;
@@ -230,6 +261,8 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
 
     /* --- 2. Normal scheduling (N >= 1) --- */
     if (s->count == 0) {
+        s->mode = SMOKE_X_SCHED_MODE_IDLE;
+        s->target_slot = -1;
         return dec;
     }
 
@@ -284,7 +317,11 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
     if (due_idx >= 0) {
         const smoke_x_sched_slot_t *slot = &s->slots[due_idx];
         s->current_freq = slot->frequency;
+        s->mode = SMOKE_X_SCHED_MODE_LOCKED_RX;
+        s->target_slot = due_idx;
         dec.target_freq = slot->frequency;
+        dec.mode = s->mode;
+        dec.target_slot = due_idx;
         int64_t until_tail =
             (slot->next_rx_us + SMOKE_X_SCHED_TAIL_US) - now_us;
         if (until_tail < 100000LL) until_tail = 100000LL;
@@ -311,7 +348,11 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         int64_t next_toggle = 0;
         uint32_t f = step_bg_sync_freq(s, now_us, &next_toggle);
         s->current_freq = f;
+        s->mode = SMOKE_X_SCHED_MODE_BG_SYNC;
+        s->target_slot = -1;
         dec.target_freq = f;
+        dec.mode = s->mode;
+        dec.target_slot = -1;
 
         int64_t rem_bg =
             SMOKE_X_SCHED_BG_SYNC_WINDOW_US - s->bg_sync_listened_us;
@@ -334,7 +375,11 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         int64_t next_toggle = 0;
         uint32_t f = step_bg_sync_freq(s, now_us, &next_toggle);
         s->current_freq = f;
+        s->mode = SMOKE_X_SCHED_MODE_BG_SYNC;
+        s->target_slot = -1;
         dec.target_freq = f;
+        dec.mode = s->mode;
+        dec.target_slot = -1;
         int64_t wake = next_toggle;
         if (earliest_lead_us != INT64_MAX) {
             int64_t until_lead = earliest_lead_us - now_us;
@@ -349,7 +394,11 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
     if (acq_idx >= 0) {
         const smoke_x_sched_slot_t *slot = &s->slots[acq_idx];
         s->current_freq = slot->frequency;
+        s->mode = SMOKE_X_SCHED_MODE_ACQUIRE;
+        s->target_slot = acq_idx;
         dec.target_freq = slot->frequency;
+        dec.mode = s->mode;
+        dec.target_slot = acq_idx;
 
         int64_t rem_dwell =
             SMOKE_X_SCHED_ACQ_DWELL_US - slot->acq_listened_us;
@@ -372,7 +421,11 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         int64_t next_toggle = 0;
         uint32_t f = step_bg_sync_freq(s, now_us, &next_toggle);
         s->current_freq = f;
+        s->mode = SMOKE_X_SCHED_MODE_BG_SYNC;
+        s->target_slot = -1;
         dec.target_freq = f;
+        dec.mode = s->mode;
+        dec.target_slot = -1;
 
         int64_t wake = next_toggle;
         if (earliest_lead_us != INT64_MAX) {
@@ -389,7 +442,11 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
     if (next_locked_idx >= 0) {
         const smoke_x_sched_slot_t *slot = &s->slots[next_locked_idx];
         s->current_freq = slot->frequency;
+        s->mode = SMOKE_X_SCHED_MODE_PARK;
+        s->target_slot = next_locked_idx;
         dec.target_freq = slot->frequency;
+        dec.mode = s->mode;
+        dec.target_slot = next_locked_idx;
         int64_t until_lead = earliest_lead_us - now_us;
         if (until_lead < 100000LL) until_lead = 100000LL;
         dec.wake_in_us = until_lead < 1000000LL ? until_lead : 1000000LL;

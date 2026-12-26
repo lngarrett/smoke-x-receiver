@@ -4,6 +4,7 @@ import StatusForm from "../components/StatusForm.vue"
 import MqttConfigForm from "../components/MqttConfigForm.vue"
 import SmokeXConfigForm from "../components/SmokeXConfigForm.vue"
 import LoraAdvancedForm from "../components/LoraAdvancedForm.vue"
+import RadioTunerView from "../components/RadioTunerView.vue"
 
 const routes = [
   {
@@ -25,6 +26,11 @@ const routes = [
     path: "/pairing",
     name: "pairing",
     component: SmokeXConfigForm,
+  },
+  {
+    path: "/radio",
+    name: "radio",
+    component: RadioTunerView,
   },
   {
     // Deep-linkable: "/lora" is whitelisted in the firmware's SPA routing.

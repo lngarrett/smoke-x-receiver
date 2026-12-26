@@ -106,6 +106,62 @@ export default [
       })
     )
   }),
+  rest.get("/radio-debug", (req, res, ctx) => {
+    return res(
+      ctx.delay(100),
+      ctx.json({
+        nowMs: Date.now(),
+        seq: 2,
+        activeFrequency: 925000000,
+        mode: "locked_rx",
+        modeSlot: 0,
+        hopCount: 6,
+        rxCount: 2,
+        isPairing: false,
+        pairPendingId: "",
+        pairPendingFreq: 0,
+        bandMin: 902000000,
+        bandMax: 928000000,
+        x4SyncFreq: 915000000,
+        x2SyncFreq: 920000000,
+        leadMs: 2500,
+        tailMs: 4000,
+        units: [
+          {
+            slot: 0,
+            deviceId: "asBrmp",
+            name: "",
+            deviceModel: "X4",
+            frequency: 925000000,
+            locked: true,
+            hasData: true,
+            periodMs: 30300,
+            lastRxAgeMs: 4200,
+            nextRxInMs: 26100,
+            rssi: -68,
+            snr: 10,
+            rxCount: 2,
+            misses: 0,
+          },
+        ],
+        events: [
+          {
+            seq: 2,
+            tsMs: Date.now(),
+            kind: "rx_data",
+            freq: 925000000,
+            slot: 0,
+            deviceId: "asBrmp",
+            label: "asBrmp",
+            rssi: -68,
+            snr: 10,
+            size: 76,
+            detail: "250.4F / 162.1F",
+          },
+        ],
+      })
+    )
+  }),
   rest.get("/mqtt-config", (req, res, ctx) => {
     return res(
       ctx.delay(500),

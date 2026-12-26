@@ -103,9 +103,14 @@
         <span>0x{{ rfParams.syncWord.toString(16) }}</span>
         <span>CRC</span><span>{{ rfParams.enableCRC ? "on" : "off" }}</span>
       </div>
-      <router-link to="/lora" class="advanced-link">
-        Advanced RF settings &rarr;
-      </router-link>
+      <div class="rf-links">
+        <router-link to="/radio" class="advanced-link">
+          Live Radio Tuner &rarr;
+        </router-link>
+        <router-link to="/lora" class="advanced-link">
+          Advanced RF settings &rarr;
+        </router-link>
+      </div>
     </div>
 
     <section v-if="otaInfo" class="panel-card">
@@ -406,10 +411,15 @@ export default {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
+.rf-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6em 1.25em;
+  margin-top: 1em;
+}
 .advanced-link {
   display: inline-block;
-  margin-top: 1em;
-  color: var(--accent);
+  color: var(--brand-amber);
   font-weight: bold;
   text-decoration: none;
   font-size: 0.85em;

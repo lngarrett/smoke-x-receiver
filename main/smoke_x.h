@@ -66,6 +66,10 @@ esp_err_t smoke_x_rename_device(const char *device_id, const char *name);
    all paired units. */
 char *smoke_x_get_data_json_alloc(const char *device_id);
 
+/* Heap-allocated JSON for /radio-debug (caller must free()). Returns live
+   tuner state, unit schedule windows, and recent radio events with seq > since. */
+char *smoke_x_get_radio_debug_json_alloc(uint32_t since_seq);
+
 /* Legacy single-device helpers (operate on slot 0) */
 esp_err_t smoke_x_get_config(smoke_x_config_t *p_config);
 esp_err_t smoke_x_get_state(smoke_x_state_t *p_state);

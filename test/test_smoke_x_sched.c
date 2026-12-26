@@ -219,17 +219,22 @@ static void test_add_unit_pairing_and_timeout(void) {
     smoke_x_sched_start_pairing(&s, 1000000LL);
     smoke_x_sched_decision_t d1 = smoke_x_sched_step(&s, 1000000LL);
     EXPECT(d1.target_freq == SMOKE_X_SCHED_X4_SYNC_FREQ);
+    EXPECT(d1.mode == SMOKE_X_SCHED_MODE_PAIR_SCAN);
+    EXPECT(strcmp(smoke_x_sched_mode_name(d1.mode), "pair_scan") == 0);
     EXPECT(!d1.pair_timed_out);
 
     /* After 3.3 s, toggles to X2 sync freq */
     smoke_x_sched_decision_t d2 = smoke_x_sched_step(&s, 4500000LL);
     EXPECT(d2.target_freq == SMOKE_X_SCHED_X2_SYNC_FREQ);
+    EXPECT(d2.mode == SMOKE_X_SCHED_MODE_PAIR_SCAN);
 
     /* After 120 s with no sync, auto-returns to existing paired unit */
     smoke_x_sched_decision_t d3 = smoke_x_sched_step(&s, 122000000LL);
     EXPECT(d3.pair_timed_out);
     EXPECT(s.pair_state == SMOKE_X_PAIR_IDLE);
     EXPECT(d3.target_freq == 925000000U);
+    EXPECT(d3.mode == SMOKE_X_SCHED_MODE_ACQUIRE);
+    EXPECT(d3.target_slot == 0);
 }
 
 static void test_remove_slot_compacts_cleanly(void) {

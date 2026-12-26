@@ -38,6 +38,17 @@ const TABS = [
       "M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",
     ],
   },
+  {
+    to: "/radio",
+    label: "Radio",
+    icon: [
+      "M4.9 19.1C1 15.2 1 8.8 4.9 4.9",
+      "M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5",
+      "M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5",
+      "M19.1 4.9C23 8.8 23 15.1 19.1 19",
+      "M12 12h.01",
+    ],
+  },
   { to: "/mqtt", label: "MQTT", icon: ["M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"] },
 ]
 
@@ -134,6 +145,31 @@ onMounted(startDevicePolling)
           >
             {{ statusText }}
           </span>
+          <router-link
+            to="/radio"
+            class="nav-toggle"
+            :class="{ active: route.path === '/radio' }"
+            title="Live Radio Tuner"
+            aria-label="Open live radio tuner"
+            @click="navOpen = false"
+          >
+            <svg
+              class="nav-toggle-icon"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9" />
+              <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5" />
+              <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5" />
+              <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19" />
+              <circle cx="12" cy="12" r="1.5" fill="currentColor" />
+            </svg>
+          </router-link>
           <button
             class="theme-toggle"
             type="button"
