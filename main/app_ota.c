@@ -127,7 +127,7 @@ esp_err_t app_ota_app_post_handler(httpd_req_t *req) {
                 err = ESP_ERR_OTA_VALIDATE_FAILED;
                 break;
             }
-            err = esp_ota_begin(update_part, (size_t)req->content_len,
+            err = esp_ota_begin(update_part, OTA_WITH_SEQUENTIAL_WRITES,
                                 &ota_handle);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "esp_ota_begin failed: %s", esp_err_to_name(err));
