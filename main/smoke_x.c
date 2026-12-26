@@ -239,7 +239,7 @@ static void handle_sync_msg(const char *msg) {
 
     bool should_ack = false;
     xSemaphoreTake(xSmokeXMutex, portMAX_DELAY);
-    if (sched.pair_state == SMOKE_X_PAIR_SCANNING) {
+    if (sched.pair_state != SMOKE_X_PAIR_WAIT_DATA) {
         int existing = find_unit_locked(parsed.device_id);
         if (existing < 0 && unit_count >= SMOKE_X_MAX_DEVICES) {
             ESP_LOGW(TAG, "Device table full (%d units); ignoring sync from %s",

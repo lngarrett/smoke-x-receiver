@@ -10,9 +10,16 @@ static void reset_slot_tracking(smoke_x_sched_slot_t *slot,
     slot->period_us = SMOKE_X_SCHED_DEFAULT_PERIOD_US;
 }
 
+static bool is_sync_freq(uint32_t freq) {
+    return freq == SMOKE_X_SCHED_X4_SYNC_FREQ ||
+           freq == SMOKE_X_SCHED_X2_SYNC_FREQ;
+}
+
 void smoke_x_sched_init(smoke_x_sched_t *s) {
     if (!s) return;
     memset(s, 0, sizeof(*s));
+    s->bg_sync_enabled = true;
+    s->bg_sync_freq = SMOKE_X_SCHED_X4_SYNC_FREQ;
     s->pair_state = SMOKE_X_PAIR_IDLE;
     s->pair_scan_freq = SMOKE_X_SCHED_X4_SYNC_FREQ;
 }
@@ -96,34 +103,60 @@ void smoke_x_sched_finish_pairing(smoke_x_sched_t *s) {
     s->pair_pending_id[0] = '\0';
 }
 
-/* Advance cursor to the next ACQUIRING slot (preferring a distinct frequency).
-   Returns index or -1 if no slots are acquiring. */
+static uint32_t step_bg_sync_freq(smoke_x_sched_t *s, int64_t now_us,
+                                  int64_t *next_toggle_out) {
+    if (s->bg_sync_last_toggle_us == 0) {
+        s->bg_sync_last_toggle_us = now_us;
+        s->bg_sync_freq = SMOKE_X_SCHED_X4_SYNC_FREQ;
+    } else if (now_us - s->bg_sync_last_toggle_us >=
+               SMOKE_X_SCHED_SYNC_STEP_US) {
+        s->bg_sync_freq = (s->bg_sync_freq == SMOKE_X_SCHED_X4_SYNC_FREQ)
+                              ? SMOKE_X_SCHED_X2_SYNC_FREQ
+                              : SMOKE_X_SCHED_X4_SYNC_FREQ;
+        s->bg_sync_last_toggle_us = now_us;
+    }
+    if (next_toggle_out) {
+        int64_t rem = SMOKE_X_SCHED_SYNC_STEP_US -
+                      (now_us - s->bg_sync_last_toggle_us);
+        if (rem < 100000LL) rem = 100000LL;
+        *next_toggle_out = rem;
+    }
+    return s->bg_sync_freq;
+}
+
+/* Advance cursor across ACQUIRING slots. Returns slot index, or -1 if none are
+   acquiring. When a dwell finishes and bg_sync_enabled is true, sets
+   bg_sync_in_acq_slot so we insert one brief 915/920 MHz sync check before
+   moving on. */
 static int select_acquiring_slot(smoke_x_sched_t *s) {
     if (s->count == 0) return -1;
 
-    /* Check if current cursor is acquiring and still has dwell budget left. */
     if (s->acq_cursor < s->count && !s->slots[s->acq_cursor].locked) {
         if (s->slots[s->acq_cursor].acq_listened_us <
             SMOKE_X_SCHED_ACQ_DWELL_US) {
             return (int)s->acq_cursor;
         }
-        /* Budget exhausted — rotate to a different acquiring frequency if one
-           exists, otherwise reset dwell and stay on this one. */
+        /* Dwell exhausted: rotate cursor to next acquiring slot and trigger a
+           short background SYNC window if enabled. */
         uint32_t prev_freq = s->slots[s->acq_cursor].frequency;
+        s->slots[s->acq_cursor].acq_listened_us = 0;
         for (size_t step = 1; step <= s->count; step++) {
             size_t cand = (s->acq_cursor + step) % s->count;
             if (!s->slots[cand].locked &&
                 s->slots[cand].frequency != prev_freq) {
                 s->acq_cursor = cand;
                 s->slots[cand].acq_listened_us = 0;
-                return (int)cand;
+                break;
             }
         }
-        s->slots[s->acq_cursor].acq_listened_us = 0;
+        if (s->bg_sync_enabled) {
+            s->bg_sync_in_acq_slot = true;
+            s->bg_sync_listened_us = 0;
+            s->bg_sync_last_toggle_us = 0;
+        }
         return (int)s->acq_cursor;
     }
 
-    /* Current cursor is locked; find the next acquiring slot. */
     for (size_t step = 1; step <= s->count; step++) {
         size_t cand = (s->acq_cursor + step) % s->count;
         if (!s->slots[cand].locked) {
@@ -151,7 +184,7 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
     }
     s->last_step_us = now_us;
 
-    /* --- 1. Pairing overlay --- */
+    /* --- 1. Pairing overlay (manual scan or active SYNC->DATA handshake) --- */
     if (s->pair_state == SMOKE_X_PAIR_WAIT_DATA) {
         if (now_us - s->pair_started_us >= SMOKE_X_SCHED_PAIR_DATA_TIMEOUT_US) {
             if (s->count > 0) {
@@ -195,24 +228,25 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         }
     }
 
-    /* --- 2. Normal scheduling --- */
+    /* --- 2. Normal scheduling (N >= 1) --- */
     if (s->count == 0) {
         return dec;
     }
 
-    if (s->count == 1) {
-        s->current_freq = s->slots[0].frequency;
-        dec.target_freq = s->slots[0].frequency;
-        dec.wake_in_us = 1000000LL;
-        return dec;
-    }
-
-    /* Account elapsed listen time for any acquiring slot on current_freq. */
+    /* Account elapsed listen time on current_freq. */
     if (elapsed_us > 0 && s->current_freq != 0) {
-        for (size_t i = 0; i < s->count; i++) {
-            if (!s->slots[i].locked &&
-                s->slots[i].frequency == s->current_freq) {
-                s->slots[i].acq_listened_us += elapsed_us;
+        if (s->bg_sync_in_acq_slot && is_sync_freq(s->current_freq)) {
+            s->bg_sync_listened_us += elapsed_us;
+            if (s->bg_sync_listened_us >= SMOKE_X_SCHED_BG_SYNC_WINDOW_US) {
+                s->bg_sync_in_acq_slot = false;
+                s->bg_sync_listened_us = 0;
+            }
+        } else {
+            for (size_t i = 0; i < s->count; i++) {
+                if (!s->slots[i].locked &&
+                    s->slots[i].frequency == s->current_freq) {
+                    s->slots[i].acq_listened_us += elapsed_us;
+                }
             }
         }
     }
@@ -232,8 +266,7 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         }
     }
 
-    /* Check for any locked slot currently inside its [next - LEAD, next + TAIL]
-       arrival window. Pick the earliest deadline (tie-break: oldest last_rx). */
+    /* Priority 1: Any locked slot currently inside [next - LEAD, next + TAIL]. */
     int due_idx = -1;
     for (size_t i = 0; i < s->count; i++) {
         const smoke_x_sched_slot_t *slot = &s->slots[i];
@@ -259,7 +292,7 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         return dec;
     }
 
-    /* Find the earliest upcoming locked arrival window. */
+    /* Find the earliest upcoming locked arrival window for preemption. */
     int next_locked_idx = -1;
     int64_t earliest_lead_us = INT64_MAX;
     for (size_t i = 0; i < s->count; i++) {
@@ -272,9 +305,47 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         }
     }
 
-    /* Fill idle time with an acquiring slot (if any), preempting cleanly at
-       earliest_lead_us. */
+    /* Priority 2: Brief background SYNC window interleaved between acquiring
+       sweeps (preempted cleanly by any locked unit). */
+    if (s->bg_sync_enabled && s->bg_sync_in_acq_slot) {
+        int64_t next_toggle = 0;
+        uint32_t f = step_bg_sync_freq(s, now_us, &next_toggle);
+        s->current_freq = f;
+        dec.target_freq = f;
+
+        int64_t rem_bg =
+            SMOKE_X_SCHED_BG_SYNC_WINDOW_US - s->bg_sync_listened_us;
+        int64_t wake = next_toggle < rem_bg ? next_toggle : rem_bg;
+        if (earliest_lead_us != INT64_MAX) {
+            int64_t until_lead = earliest_lead_us - now_us;
+            if (until_lead < wake) wake = until_lead;
+        }
+        if (wake < 100000LL) wake = 100000LL;
+        if (wake > 1000000LL) wake = 1000000LL;
+        dec.wake_in_us = wake;
+        return dec;
+    }
+
+    /* Priority 3: Fill idle time with an acquiring slot (if any). */
     int acq_idx = select_acquiring_slot(s);
+    if (s->bg_sync_enabled && s->bg_sync_in_acq_slot) {
+        /* select_acquiring_slot just finished a dwell and requested a sync
+           check; enter it immediately so we don't wait an extra tick. */
+        int64_t next_toggle = 0;
+        uint32_t f = step_bg_sync_freq(s, now_us, &next_toggle);
+        s->current_freq = f;
+        dec.target_freq = f;
+        int64_t wake = next_toggle;
+        if (earliest_lead_us != INT64_MAX) {
+            int64_t until_lead = earliest_lead_us - now_us;
+            if (until_lead < wake) wake = until_lead;
+        }
+        if (wake < 100000LL) wake = 100000LL;
+        if (wake > 1000000LL) wake = 1000000LL;
+        dec.wake_in_us = wake;
+        return dec;
+    }
+
     if (acq_idx >= 0) {
         const smoke_x_sched_slot_t *slot = &s->slots[acq_idx];
         s->current_freq = slot->frequency;
@@ -294,8 +365,27 @@ smoke_x_sched_decision_t smoke_x_sched_step(smoke_x_sched_t *s,
         return dec;
     }
 
-    /* All units are locked and none are due yet: pre-park on the next due
-       unit's frequency so we catch any early/button-triggered packet. */
+    /* Priority 4: All paired units are LOCKED and none are due right now.
+       Use this free idle gap to listen on 915 / 920 MHz so holding SYNC on any
+       new Smoke X base auto-enrolls it in ~5-10 seconds without touching the UI. */
+    if (s->bg_sync_enabled && s->count < SMOKE_X_MAX_DEVICES) {
+        int64_t next_toggle = 0;
+        uint32_t f = step_bg_sync_freq(s, now_us, &next_toggle);
+        s->current_freq = f;
+        dec.target_freq = f;
+
+        int64_t wake = next_toggle;
+        if (earliest_lead_us != INT64_MAX) {
+            int64_t until_lead = earliest_lead_us - now_us;
+            if (until_lead < wake) wake = until_lead;
+        }
+        if (wake < 100000LL) wake = 100000LL;
+        if (wake > 1000000LL) wake = 1000000LL;
+        dec.wake_in_us = wake;
+        return dec;
+    }
+
+    /* Table full or bg_sync disabled: pre-park on the next due unit. */
     if (next_locked_idx >= 0) {
         const smoke_x_sched_slot_t *slot = &s->slots[next_locked_idx];
         s->current_freq = slot->frequency;

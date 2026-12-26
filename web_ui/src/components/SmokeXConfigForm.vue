@@ -80,7 +80,12 @@
         </div>
       </div>
 
-      <p v-else-if="!isLoading && !isPairing" class="muted">
+      <p v-if="devices.length && !isPairing && devices.length < maxDevices" class="muted">
+        Hold <b>SYNC</b> on any new Smoke X base to add it automatically in the
+        background, or tap <b>Pair unit</b> for immediate scanning.
+      </p>
+
+      <p v-else-if="!devices.length && !isLoading && !isPairing" class="muted">
         No Smoke X units paired yet.
       </p>
     </section>

@@ -39,11 +39,12 @@
 #define SMOKE_X_SCHED_DEFAULT_PERIOD_US 30300000LL
 #define SMOKE_X_SCHED_MIN_PERIOD_US 28000000LL
 #define SMOKE_X_SCHED_MAX_PERIOD_US 33000000LL
-#define SMOKE_X_SCHED_LEAD_US 2000000LL
+#define SMOKE_X_SCHED_LEAD_US 2500000LL
 #define SMOKE_X_SCHED_TAIL_US 4000000LL
 #define SMOKE_X_SCHED_LOCK_LOSS_MISSES 3
-#define SMOKE_X_SCHED_ACQ_DWELL_US 34000000LL
+#define SMOKE_X_SCHED_ACQ_DWELL_US 32000000LL
 #define SMOKE_X_SCHED_SYNC_STEP_US 3300000LL
+#define SMOKE_X_SCHED_BG_SYNC_WINDOW_US 7000000LL
 #define SMOKE_X_SCHED_PAIR_TIMEOUT_US 120000000LL
 #define SMOKE_X_SCHED_PAIR_DATA_TIMEOUT_US 45000000LL
 
@@ -70,6 +71,14 @@ typedef struct {
     uint32_t current_freq;
     int64_t last_step_us;
     size_t acq_cursor;
+
+    /* Background SYNC listening during idle gaps so holding SYNC on any new
+       Smoke X base auto-enrolls it without touching the Web UI. */
+    bool bg_sync_enabled;
+    bool bg_sync_in_acq_slot;
+    int64_t bg_sync_listened_us;
+    int64_t bg_sync_last_toggle_us;
+    uint32_t bg_sync_freq;
 
     smoke_x_pair_state_t pair_state;
     int64_t pair_started_us;

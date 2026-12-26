@@ -63,15 +63,56 @@ static void run_sim(smoke_x_sched_t *s, sim_unit_t *u, size_t n,
     }
 }
 
-static void test_single_unit_never_hops(void) {
+static void test_single_unit_bg_sync_preserves_100pct_capture(void) {
     smoke_x_sched_t s;
     smoke_x_sched_init(&s);
     EXPECT(smoke_x_sched_add_slot(&s, 925000000U) == 0);
 
-    for (int64_t t = 0; t < 300000000LL; t += 1000000LL) {
-        smoke_x_sched_decision_t d = smoke_x_sched_step(&s, t);
-        EXPECT(d.target_freq == 925000000U);
+    sim_unit_t u[1] = {
+        {.freq = 925000000U, .period_us = 30300000LL, .next_tx_us = 3000000LL, .online = true},
+    };
+    bool saw_x4_sync = false;
+    bool saw_x2_sync = false;
+
+    for (int64_t now = 0; now < 180000000LL; now += 100000LL) {
+        smoke_x_sched_decision_t dec = smoke_x_sched_step(&s, now);
+        if (dec.target_freq == SMOKE_X_SCHED_X4_SYNC_FREQ) saw_x4_sync = true;
+        if (dec.target_freq == SMOKE_X_SCHED_X2_SYNC_FREQ) saw_x2_sync = true;
+        if (now >= u[0].next_tx_us) {
+            u[0].tx_count++;
+            if (dec.target_freq == u[0].freq) {
+                u[0].rx_count++;
+                smoke_x_sched_on_rx(&s, 0, now);
+            }
+            u[0].next_tx_us += u[0].period_us;
+        }
     }
+
+    EXPECT(s.slots[0].locked);
+    EXPECT(u[0].rx_count == u[0].tx_count);
+    EXPECT(saw_x4_sync);
+    EXPECT(saw_x2_sync);
+}
+
+static void test_offline_unit_still_visits_bg_sync_within_60s(void) {
+    smoke_x_sched_t s;
+    smoke_x_sched_init(&s);
+    EXPECT(smoke_x_sched_add_slot(&s, 925000000U) == 0);
+
+    int64_t first_x4_sync = -1;
+    int64_t first_x2_sync = -1;
+    for (int64_t now = 0; now < 60000000LL; now += 100000LL) {
+        smoke_x_sched_decision_t dec = smoke_x_sched_step(&s, now);
+        if (first_x4_sync < 0 && dec.target_freq == SMOKE_X_SCHED_X4_SYNC_FREQ) {
+            first_x4_sync = now;
+        }
+        if (first_x2_sync < 0 && dec.target_freq == SMOKE_X_SCHED_X2_SYNC_FREQ) {
+            first_x2_sync = now;
+        }
+    }
+    /* Must hit both 915 and 920 MHz well inside a Smoke X base's 60s SYNC window */
+    EXPECT(first_x4_sync >= 0 && first_x4_sync < 40000000LL);
+    EXPECT(first_x2_sync >= 0 && first_x2_sync < 45000000LL);
 }
 
 static void test_two_units_phase_lock_with_drift(void) {
@@ -206,7 +247,8 @@ static void test_remove_slot_compacts_cleanly(void) {
 }
 
 int main(void) {
-    RUN(test_single_unit_never_hops);
+    RUN(test_single_unit_bg_sync_preserves_100pct_capture);
+    RUN(test_offline_unit_still_visits_bg_sync_within_60s);
     RUN(test_two_units_phase_lock_with_drift);
     RUN(test_offline_second_unit_never_starves_active_unit);
     RUN(test_six_units_all_online);
