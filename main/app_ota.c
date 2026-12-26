@@ -105,6 +105,8 @@ esp_err_t app_ota_app_post_handler(httpd_req_t *req) {
     bool begun = false;
     int remaining = req->content_len;
     size_t total_written = 0;
+    size_t next_log = 262144;
+    int timeouts = 0;
     esp_err_t err = ESP_OK;
 
     ESP_LOGI(TAG, "Starting app OTA (%d bytes) -> partition '%s'",
@@ -114,10 +116,18 @@ esp_err_t app_ota_app_post_handler(httpd_req_t *req) {
         int to_read = remaining > OTA_CHUNK_SIZE ? OTA_CHUNK_SIZE : remaining;
         int n = httpd_req_recv(req, (char *)buf, to_read);
         if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 3) {
+                ESP_LOGE(TAG, "OTA recv timed out at %zu/%d bytes",
+                         total_written, req->content_len);
+                err = ESP_ERR_TIMEOUT;
+                break;
+            }
             continue;
         }
+        timeouts = 0;
         if (n <= 0) {
-            ESP_LOGE(TAG, "OTA recv failed (%d)", n);
+            ESP_LOGE(TAG, "OTA recv failed (%d) at %zu/%d bytes", n,
+                     total_written, req->content_len);
             err = ESP_FAIL;
             break;
         }
@@ -142,6 +152,11 @@ esp_err_t app_ota_app_post_handler(httpd_req_t *req) {
         }
         total_written += (size_t)n;
         remaining -= n;
+        if (total_written >= next_log) {
+            ESP_LOGI(TAG, "OTA progress: %zu/%d bytes", total_written,
+                     req->content_len);
+            next_log += 262144;
+        }
     }
 
     free(buf);
@@ -210,23 +225,37 @@ esp_err_t app_ota_spiffs_post_handler(httpd_req_t *req) {
              spiffs->label);
     esp_vfs_spiffs_unregister(NULL);
 
-    esp_err_t err = esp_partition_erase_range(spiffs, 0, spiffs->size);
+    esp_err_t err = ESP_OK;
     int remaining = req->content_len;
     size_t offset = 0;
+    size_t erased_end = 0;
+    int timeouts = 0;
 
     while (err == ESP_OK && remaining > 0) {
         int to_read = remaining > OTA_CHUNK_SIZE ? OTA_CHUNK_SIZE : remaining;
         int n = httpd_req_recv(req, (char *)buf, to_read);
         if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            if (++timeouts >= 3) {
+                err = ESP_ERR_TIMEOUT;
+                break;
+            }
             continue;
         }
+        timeouts = 0;
         if (n <= 0) {
             err = ESP_FAIL;
             break;
         }
-        err = esp_partition_write(spiffs, offset, buf, (size_t)n);
-        offset += (size_t)n;
-        remaining -= n;
+        while (offset + (size_t)n > erased_end) {
+            err = esp_partition_erase_range(spiffs, erased_end, 4096);
+            if (err != ESP_OK) break;
+            erased_end += 4096;
+        }
+        if (err == ESP_OK) {
+            err = esp_partition_write(spiffs, offset, buf, (size_t)n);
+            offset += (size_t)n;
+            remaining -= n;
+        }
     }
 
     free(buf);
