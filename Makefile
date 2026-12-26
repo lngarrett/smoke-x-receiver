@@ -280,8 +280,9 @@ dist-heltec-v2:
 			--flash_mode dio --flash_size 8MB \
 			0x1000 bootloader/bootloader.bin \
 			0x8000 partition_table/partition-table.bin \
-			0x10000 smoke-x.bin \
-			0x210000 storage.bin
+			0x10000 ota_data_initial.bin \
+			0x20000 smoke-x.bin \
+			0x420000 storage.bin
 
 # dist-heltec-v3: Build V3 and merge into a single flashable .bin
 dist-heltec-v3:
@@ -292,8 +293,9 @@ dist-heltec-v3:
 			--flash_mode dio --flash_size 8MB \
 			0x0 bootloader/bootloader.bin \
 			0x8000 partition_table/partition-table.bin \
-			0x10000 smoke-x.bin \
-			0x210000 storage.bin
+			0x10000 ota_data_initial.bin \
+			0x20000 smoke-x.bin \
+			0x420000 storage.bin
 
 # dist: Build both boards and produce merged distribution binaries
 dist: dist-heltec-v2 dist-heltec-v3

@@ -48,9 +48,9 @@ int smoke_x_parser_parse_sync(const char *msg, smoke_x_sync_t *out);
 /*
  * Parse a state message of the given probe count (2 or 4). Returns 0 on
  * success, -1 if any field is missing, num_probes is invalid, or inputs are
- * NULL. On success `out` is fully populated; `out->units` points to static
- * storage and is stable across calls (the controller relies on pointer
- * equality to detect unit changes).
+ * NULL. On success `out` is fully populated including `out->device_id`;
+ * `out->units` points to static storage and is stable across calls (the
+ * controller relies on pointer equality to detect unit changes).
  */
 int smoke_x_parser_parse_state(const char *msg, unsigned int num_probes,
                                smoke_x_state_t *out);
@@ -62,5 +62,15 @@ int smoke_x_parser_parse_state(const char *msg, unsigned int num_probes,
  */
 int smoke_x_parser_format_success(const char *device_id, char *buf,
                                   size_t buf_size);
+
+/*
+ * Produce an MQTT- and Home-Assistant-safe slug from a raw ThermoWorks
+ * device_id (which may include characters like '|' or mixed case).
+ * ASCII alphanumerics are lowercased; '-' and '_' are kept; all other bytes
+ * are encoded as 'xHH' lowercase hex so distinct IDs never collide.
+ * Returns bytes written (excluding NUL), or -1 on invalid input / overflow.
+ */
+int smoke_x_parser_sanitize_id(const char *device_id, char *buf,
+                               size_t buf_size);
 
 #endif

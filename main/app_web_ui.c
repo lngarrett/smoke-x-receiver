@@ -10,6 +10,7 @@
 #include "cJSON.h"
 #include "app_lora.h"
 #include "app_mqtt.h"
+#include "app_ota.h"
 #include "app_wifi.h"
 #include "app_web_ui.h"
 #include "smoke_x.h"
@@ -77,7 +78,7 @@ static void json_check_strncpy(cJSON *json, char **dst, char *key,
         size_t len;
         char *value;
         value = cJSON_GetObjectItem(json, key)->valuestring;
-        // TODO: app_mqtt.c should be doing this stuff
+        if (!value) return;
         len = strlen(value);
         if (len <= max_len) {
             if (*dst) {
@@ -127,9 +128,6 @@ static esp_err_t rest_common_get_handler(httpd_req_t *req) {
         strlcat(filepath, "/index.html", sizeof(filepath));
     } else {
         strlcat(filepath, req->uri, sizeof(filepath));
-        // hashed build outputs are immutable; stable-name assets (e.g. the PWA
-        // manifest, service worker, and icons) must not receive a long-lived
-        // cache so browsers can detect updates without a cache-name bump
         if (CHECK_FILE_EXTENSION(req->uri, ".webmanifest") ||
             !strcmp(req->uri, "/sw.js") || !strcmp(req->uri, "/favicon.ico") ||
             (strncmp(req->uri, "/icon-", strlen("/icon-")) == 0 &&
@@ -153,28 +151,22 @@ static esp_err_t rest_common_get_handler(httpd_req_t *req) {
     char *chunk = rest_context->scratch;
     ssize_t read_bytes;
     do {
-        /* Read file in chunks into the scratch buffer */
         read_bytes = read(fd, chunk, SCRATCH_BUFSIZE);
         if (read_bytes == -1) {
             ESP_LOGE(TAG, "Failed to read file : %s %d", filepath, errno);
         } else if (read_bytes > 0) {
-            /* Send the buffer contents as HTTP response chunk */
             if (httpd_resp_send_chunk(req, chunk, read_bytes) != ESP_OK) {
                 close(fd);
                 ESP_LOGE(TAG, "File sending failed!");
-                /* Abort sending file */
                 httpd_resp_sendstr_chunk(req, NULL);
-                /* Respond with 500 Internal Server Error */
                 httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                     "Failed to send file");
                 return ESP_FAIL;
             }
         }
     } while (read_bytes > 0);
-    /* Close file after sending complete */
     close(fd);
     ESP_LOGI(TAG, "File sending complete: %s", filepath);
-    /* Respond with an empty chunk to signal HTTP response completion */
     httpd_resp_send_chunk(req, NULL, 0);
     return ESP_OK;
 }
@@ -187,15 +179,13 @@ static esp_err_t rf_params_set_handler(httpd_req_t *req) {
     app_lora_params_t *params;
     int received = 0;
     if (total_len >= SCRATCH_BUFSIZE) {
-        /* Respond with 500 Internal Server Error */
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                             "content too long");
         return ESP_FAIL;
     }
     while (cur_len < total_len) {
-        received = httpd_req_recv(req, buf + cur_len, total_len);
+        received = httpd_req_recv(req, buf + cur_len, total_len - cur_len);
         if (received <= 0) {
-            /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                 "Failed to post control value");
             return ESP_FAIL;
@@ -205,10 +195,13 @@ static esp_err_t rf_params_set_handler(httpd_req_t *req) {
     buf[total_len] = '\0';
 
     cJSON *root = cJSON_Parse(buf);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
     char *param_str = cJSON_Print(root);
     ESP_LOGI(TAG, "Setting RF params: \n%s", param_str);
 
-    // TODO check that key exists cJSON_HasObjectItem
     params = calloc(1, sizeof(app_lora_params_t));
     params->tx_power = cJSON_GetObjectItem(root, "txPower")->valueint;
     params->bandwidth = cJSON_GetObjectItem(root, "bandwidth")->valueint;
@@ -259,19 +252,48 @@ static esp_err_t rf_params_get_handler(httpd_req_t *req) {
     return ESP_FAIL;
 }
 
-/* Handler for getting pairing status */
+/* Handler for getting pairing status (legacy fields + N-unit devices array) */
 static esp_err_t pairing_status_get_handler(httpd_req_t *req) {
-    smoke_x_config_t smoke_x_config;
-    smoke_x_get_config(&smoke_x_config);
+    smoke_x_config_t primary_cfg;
+    smoke_x_get_config(&primary_cfg);
+    size_t count = smoke_x_get_device_count();
 
     httpd_resp_set_type(req, "application/json");
     cJSON *root = cJSON_CreateObject();
-    cJSON_AddNumberToObject(root, "isPaired", smoke_x_is_configured());
-    cJSON_AddNumberToObject(root, "currentFrequency", smoke_x_config.frequency);
-    cJSON_AddStringToObject(root, "deviceId", smoke_x_config.device_id);
+    cJSON_AddNumberToObject(root, "isPaired", count > 0 ? 1 : 0);
+    cJSON_AddBoolToObject(root, "isPairing", smoke_x_is_pairing());
+    cJSON_AddNumberToObject(root, "deviceCount", (double)count);
+    cJSON_AddNumberToObject(root, "maxDevices", SMOKE_X_MAX_DEVICES);
+    cJSON_AddNumberToObject(root, "activeFrequency",
+                            smoke_x_get_active_frequency());
+    cJSON_AddNumberToObject(root, "currentFrequency", primary_cfg.frequency);
+    cJSON_AddStringToObject(root, "deviceId", primary_cfg.device_id);
     cJSON_AddStringToObject(root, "deviceModel",
-                            smoke_x_config.num_probes == 2 ? "X2" : "X4");
-    char *json_str = cJSON_Print(root);
+                            primary_cfg.num_probes == 2 ? "X2" : "X4");
+
+    cJSON *devices = cJSON_AddArrayToObject(root, "devices");
+    for (size_t i = 0; i < count; i++) {
+        smoke_x_device_info_t info;
+        if (smoke_x_get_device_info(i, &info) != ESP_OK) continue;
+        cJSON *entry = cJSON_CreateObject();
+        cJSON_AddNumberToObject(entry, "slot", (double)info.slot);
+        cJSON_AddStringToObject(entry, "deviceId", info.config.device_id);
+        cJSON_AddStringToObject(entry, "deviceModel",
+                                info.config.num_probes == 2 ? "X2" : "X4");
+        cJSON_AddNumberToObject(entry, "numProbes", info.config.num_probes);
+        cJSON_AddNumberToObject(entry, "frequency", info.config.frequency);
+        cJSON_AddStringToObject(entry, "name", info.config.name);
+        cJSON_AddBoolToObject(entry, "hasData", info.has_data);
+        cJSON_AddBoolToObject(entry, "locked", info.locked);
+        cJSON_AddNumberToObject(entry, "lastRxAgeMs",
+                                (double)info.last_rx_age_ms);
+        cJSON_AddNumberToObject(entry, "periodMs", info.period_ms);
+        cJSON_AddNumberToObject(entry, "rssi", info.last_rssi);
+        cJSON_AddNumberToObject(entry, "snr", info.last_snr);
+        cJSON_AddItemToArray(devices, entry);
+    }
+
+    char *json_str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (json_str) {
         httpd_resp_sendstr(req, json_str);
@@ -283,10 +305,17 @@ static esp_err_t pairing_status_get_handler(httpd_req_t *req) {
 
 /* Handler for getting data/history status */
 static esp_err_t data_get_handler(httpd_req_t *req) {
-    char *json_str = smoke_x_get_data_json();
+    char query[64] = {0};
+    char dev_id[SMOKE_X_DEVICE_ID_LEN] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        httpd_query_key_value(query, "deviceId", dev_id, sizeof(dev_id));
+    }
+
+    char *json_str = smoke_x_get_data_json_alloc(dev_id[0] ? dev_id : NULL);
     if (json_str) {
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, json_str);
+        free(json_str);
         return ESP_OK;
     }
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
@@ -323,15 +352,13 @@ static esp_err_t wifi_config_set_handler(httpd_req_t *req) {
     char *buf = ((rest_server_context_t *)(req->user_ctx))->scratch;
     int received = 0;
     if (total_len >= SCRATCH_BUFSIZE) {
-        /* Respond with 500 Internal Server Error */
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                             "content too long");
         return ESP_FAIL;
     }
     while (cur_len < total_len) {
-        received = httpd_req_recv(req, buf + cur_len, total_len);
+        received = httpd_req_recv(req, buf + cur_len, total_len - cur_len);
         if (received <= 0) {
-            /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                 "Failed to post control value");
             return ESP_FAIL;
@@ -341,12 +368,12 @@ static esp_err_t wifi_config_set_handler(httpd_req_t *req) {
     buf[total_len] = '\0';
 
     cJSON *root = cJSON_Parse(buf);
-    char *param_str = cJSON_Print(root);
-    ESP_LOGI(TAG, "Setting wifi params: \n%s", param_str);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
 
     app_wifi_params_t app_wifi_params;
-
-    // TODO check that key exists cJSON_HasObjectItem
     app_wifi_params.mode = cJSON_GetObjectItem(root, "mode")->valueint;
     app_wifi_params.auth_type = cJSON_GetObjectItem(root, "authType")->valueint;
     strncpy(app_wifi_params.ssid,
@@ -360,7 +387,6 @@ static esp_err_t wifi_config_set_handler(httpd_req_t *req) {
             sizeof(app_wifi_params.password));
 
     cJSON_Delete(root);
-    free(param_str);
     httpd_resp_sendstr(req, "Post control value successfully");
     app_wifi_set_params(&app_wifi_params);
 
@@ -423,21 +449,18 @@ static esp_err_t mqtt_config_get_handler(httpd_req_t *req) {
 
 /* Handler for setting mqtt config */
 static esp_err_t mqtt_config_set_handler(httpd_req_t *req) {
-    // TODO: Factor out boilerplate for getters
     int total_len = req->content_len;
     int cur_len = 0;
     char *buf = ((rest_server_context_t *)(req->user_ctx))->scratch;
     int received = 0;
     if (total_len >= SCRATCH_BUFSIZE) {
-        /* Respond with 500 Internal Server Error */
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                             "content too long");
         return ESP_FAIL;
     }
     while (cur_len < total_len) {
-        received = httpd_req_recv(req, buf + cur_len, total_len);
+        received = httpd_req_recv(req, buf + cur_len, total_len - cur_len);
         if (received <= 0) {
-            /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                 "Failed to post control value");
             return ESP_FAIL;
@@ -447,8 +470,10 @@ static esp_err_t mqtt_config_set_handler(httpd_req_t *req) {
     buf[total_len] = '\0';
 
     cJSON *root = cJSON_Parse(buf);
-    char *param_str = cJSON_Print(root);
-    ESP_LOGI(TAG, "Setting mqtt params: \n%s", param_str);
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
 
     app_mqtt_params_t app_mqtt_params = {0};
 
@@ -469,20 +494,14 @@ static esp_err_t mqtt_config_set_handler(httpd_req_t *req) {
     cJSON *cert_auth_item = cJSON_GetObjectItem(root, APP_MQTT_CERT_AUTH);
     if (cert_auth_item) {
         app_mqtt_params.cert_auth = cert_auth_item->valueint;
-    } else {
-        ESP_LOGE(TAG, "Key '%s' not found in JSON", APP_MQTT_CERT_AUTH);
     }
     cJSON *enabled_item = cJSON_GetObjectItem(root, APP_MQTT_ENABLED);
     if (enabled_item) {
         app_mqtt_params.enabled = enabled_item->valueint;
-    } else {
-        ESP_LOGE(TAG, "Key '%s' not found in JSON", APP_MQTT_ENABLED);
     }
     cJSON *ha_discovery_item = cJSON_GetObjectItem(root, APP_MQTT_HA_DISCOVERY);
     if (ha_discovery_item) {
         app_mqtt_params.ha_discovery = ha_discovery_item->valueint;
-    } else {
-        ESP_LOGE(TAG, "Key '%s' not found in JSON", APP_MQTT_HA_DISCOVERY);
     }
     json_check_strncpy(root, &app_mqtt_params.ha_base_topic,
                        APP_MQTT_HA_BASE_TOPIC, APP_MQTT_MAX_TOPIC_LEN);
@@ -494,7 +513,6 @@ static esp_err_t mqtt_config_set_handler(httpd_req_t *req) {
                        APP_MQTT_MAX_TOPIC_LEN);
 
     cJSON_Delete(root);
-    free(param_str);
     httpd_resp_sendstr(req, "Post control value successfully");
 
     return app_mqtt_set_params(&app_mqtt_params);
@@ -507,15 +525,13 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
     char *buf = ((rest_server_context_t *)(req->user_ctx))->scratch;
     int received = 0;
     if (total_len >= SCRATCH_BUFSIZE) {
-        /* Respond with 500 Internal Server Error */
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                             "content too long");
         return ESP_FAIL;
     }
     while (cur_len < total_len) {
-        received = httpd_req_recv(req, buf + cur_len, total_len);
+        received = httpd_req_recv(req, buf + cur_len, total_len - cur_len);
         if (received <= 0) {
-            /* Respond with 500 Internal Server Error */
             httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                                 "Failed to post command");
             return ESP_FAIL;
@@ -525,41 +541,80 @@ static esp_err_t cmd_handler(httpd_req_t *req) {
     buf[total_len] = '\0';
 
     cJSON *root = cJSON_Parse(buf);
-    char *cmd;
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+        return ESP_FAIL;
+    }
     char *param_str = cJSON_Print(root);
     ESP_LOGI(TAG, "Applying command: \n%s", param_str);
     free(param_str);
 
-    if (cJSON_HasObjectItem(root, "command")) {
-        cmd = cJSON_GetObjectItem(root, "command")->valuestring;
+    cJSON *cmd_item = cJSON_GetObjectItem(root, "command");
+    if (cmd_item && cJSON_IsString(cmd_item)) {
+        const char *cmd = cmd_item->valuestring;
         if (strcmp(cmd, "startTx") == 0) {
-            app_lora_tx_msg_t task_arg;
-            task_arg.repeat_interval_ms = 0;
+            app_lora_tx_msg_t task_arg = {0};
             task_arg.sending_task = xTaskGetCurrentTaskHandle();
-            if (cJSON_HasObjectItem(root, "message")) {
-                task_arg.msg =
-                    cJSON_GetObjectItem(root, "message")->valuestring;
+            cJSON *m = cJSON_GetObjectItem(root, "message");
+            if (m && cJSON_IsString(m)) task_arg.msg = m->valuestring;
+            cJSON *r = cJSON_GetObjectItem(root, "repeatInterval");
+            if (r && cJSON_IsNumber(r)) task_arg.repeat_interval_ms = r->valueint;
+            if (task_arg.msg) {
+                app_lora_start_tx(&task_arg);
+                ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             }
-            if (cJSON_HasObjectItem(root, "repeatInterval")) {
-                task_arg.repeat_interval_ms =
-                    cJSON_GetObjectItem(root, "repeatInterval")->valueint;
-            }
-            app_lora_start_tx(&task_arg);
-            // wait for the transmit task to copy the message
-            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         } else if (strcmp(cmd, "stopTx") == 0) {
-            app_lora_stop_tx(0, NULL);
+            app_lora_stop_tx();
         } else if (strcmp(cmd, "startRx") == 0) {
             app_lora_start_rx(NULL);
         } else if (strcmp(cmd, "stopRx") == 0) {
-            app_lora_stop_rx(NULL);
+            app_lora_stop_rx();
+        } else if (strcmp(cmd, "pair") == 0 || strcmp(cmd, "addPair") == 0) {
+            if (smoke_x_start_pairing() != ESP_OK) {
+                cJSON_Delete(root);
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                    "Maximum paired devices reached");
+                return ESP_FAIL;
+            }
+        } else if (strcmp(cmd, "cancelPair") == 0) {
+            smoke_x_cancel_pairing();
         } else if (strcmp(cmd, "unpair") == 0) {
-            smoke_x_sync();
+            cJSON *dev = cJSON_GetObjectItem(root, "deviceId");
+            const char *dev_id =
+                (dev && cJSON_IsString(dev)) ? dev->valuestring : NULL;
+            if (smoke_x_unpair_device(dev_id) != ESP_OK) {
+                cJSON_Delete(root);
+                httpd_resp_send_err(req, HTTPD_404_NOT_FOUND,
+                                    "Device not found");
+                return ESP_FAIL;
+            }
+        } else if (strcmp(cmd, "rename") == 0) {
+            cJSON *dev = cJSON_GetObjectItem(root, "deviceId");
+            cJSON *name = cJSON_GetObjectItem(root, "name");
+            if (!dev || !cJSON_IsString(dev) || !name ||
+                !cJSON_IsString(name)) {
+                cJSON_Delete(root);
+                httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                    "deviceId and name required");
+                return ESP_FAIL;
+            }
+            if (smoke_x_rename_device(dev->valuestring, name->valuestring) !=
+                ESP_OK) {
+                cJSON_Delete(root);
+                httpd_resp_send_err(req, HTTPD_404_NOT_FOUND,
+                                    "Device not found");
+                return ESP_FAIL;
+            }
         } else {
+            cJSON_Delete(root);
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                                 "Unknown command received");
             return ESP_FAIL;
         }
+    } else {
+        cJSON_Delete(root);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing command");
+        return ESP_FAIL;
     }
 
     cJSON_Delete(root);
@@ -582,76 +637,86 @@ esp_err_t app_web_ui_start() {
     httpd_handle_t server = NULL;
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.max_uri_handlers = 10;
+    config.max_uri_handlers = 16;
+    config.recv_wait_timeout = 15;
+    config.send_wait_timeout = 15;
 
     ESP_LOGI(TAG, "Starting HTTP Server");
     REST_CHECK(httpd_start(&server, &config) == ESP_OK, "Start server failed",
                err_start);
 
-    /* URI handler for status getter */
     httpd_uri_t data_get_uri = {.uri = "/data",
                                 .method = HTTP_GET,
                                 .handler = data_get_handler,
                                 .user_ctx = rest_context};
     httpd_register_uri_handler(server, &data_get_uri);
 
-    /* URI handler for pairing status getter */
     httpd_uri_t pairing_status_get_uri = {.uri = "/pairing-status",
                                           .method = HTTP_GET,
                                           .handler = pairing_status_get_handler,
                                           .user_ctx = rest_context};
     httpd_register_uri_handler(server, &pairing_status_get_uri);
 
-    /* URI handler for wifi config getter */
     httpd_uri_t wifi_config_get_uri = {.uri = "/wlan-config",
                                        .method = HTTP_GET,
                                        .handler = wifi_config_get_handler,
                                        .user_ctx = rest_context};
     httpd_register_uri_handler(server, &wifi_config_get_uri);
 
-    /* URI handler for wifi config setter */
     httpd_uri_t wifi_config_set_post_uri = {.uri = "/wlan-config",
                                             .method = HTTP_POST,
                                             .handler = wifi_config_set_handler,
                                             .user_ctx = rest_context};
     httpd_register_uri_handler(server, &wifi_config_set_post_uri);
 
-    /* URI handler for RF params getter */
     httpd_uri_t rf_params_get_uri = {.uri = "/rf-params",
                                      .method = HTTP_GET,
                                      .handler = rf_params_get_handler,
                                      .user_ctx = rest_context};
     httpd_register_uri_handler(server, &rf_params_get_uri);
 
-    /* URI handler for RF params setter */
     httpd_uri_t rf_params_set_post_uri = {.uri = "/rf-params",
                                           .method = HTTP_POST,
                                           .handler = rf_params_set_handler,
                                           .user_ctx = rest_context};
     httpd_register_uri_handler(server, &rf_params_set_post_uri);
 
-    /* URI handler for commands */
     httpd_uri_t cmd_uri = {.uri = "/cmd",
                            .method = HTTP_POST,
                            .handler = cmd_handler,
                            .user_ctx = rest_context};
     httpd_register_uri_handler(server, &cmd_uri);
 
-    /* URI handler for mqtt config getter */
     httpd_uri_t mqtt_config_get_uri = {.uri = "/mqtt-config",
                                        .method = HTTP_GET,
                                        .handler = mqtt_config_get_handler,
                                        .user_ctx = rest_context};
     httpd_register_uri_handler(server, &mqtt_config_get_uri);
 
-    /* URI handler for mqtt config setter */
     httpd_uri_t mqtt_config_set_post_uri = {.uri = "/mqtt-config",
                                             .method = HTTP_POST,
                                             .handler = mqtt_config_set_handler,
                                             .user_ctx = rest_context};
     httpd_register_uri_handler(server, &mqtt_config_set_post_uri);
 
-    /* URI handler for getting web server files */
+    httpd_uri_t ota_info_uri = {.uri = "/ota/info",
+                                .method = HTTP_GET,
+                                .handler = app_ota_info_get_handler,
+                                .user_ctx = rest_context};
+    httpd_register_uri_handler(server, &ota_info_uri);
+
+    httpd_uri_t ota_app_uri = {.uri = "/ota/app",
+                               .method = HTTP_POST,
+                               .handler = app_ota_app_post_handler,
+                               .user_ctx = rest_context};
+    httpd_register_uri_handler(server, &ota_app_uri);
+
+    httpd_uri_t ota_spiffs_uri = {.uri = "/ota/spiffs",
+                                  .method = HTTP_POST,
+                                  .handler = app_ota_spiffs_post_handler,
+                                  .user_ctx = rest_context};
+    httpd_register_uri_handler(server, &ota_spiffs_uri);
+
     httpd_uri_t common_get_uri = {.uri = "/*",
                                   .method = HTTP_GET,
                                   .handler = rest_common_get_handler,

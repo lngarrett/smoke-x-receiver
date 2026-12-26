@@ -4,7 +4,9 @@ import { useRoute, useRouter } from "vue-router"
 import { preference, cyclePreference } from "./theme"
 import {
   isPaired,
+  isPairing,
   deviceModel,
+  devices,
   reachable,
   startDevicePolling,
 } from "./device"
@@ -42,13 +44,21 @@ const TABS = [
 const statusKind = computed(() =>
   !reachable.value ? "offline" : isPaired.value ? "paired" : "unpaired"
 )
-const statusText = computed(() =>
-  statusKind.value === "offline"
-    ? "Offline"
-    : statusKind.value === "paired"
-    ? `Paired · ${deviceModel.value || "?"}`
-    : "Unpaired"
-)
+const statusText = computed(() => {
+  if (statusKind.value === "offline") return "Offline"
+  if (isPairing.value) {
+    return devices.value.length > 0
+      ? `Pairing · ${devices.value.length}`
+      : "Pairing"
+  }
+  if (statusKind.value === "paired") {
+    if (devices.value.length > 1) {
+      return `Paired · ${devices.value.length} units`
+    }
+    return `Paired · ${deviceModel.value || "?"}`
+  }
+  return "Unpaired"
+})
 
 // The tab strip is a "configuration mode": opening the menu reveals the three
 // config pages; the dashboard is home. The strip stays visible while on any

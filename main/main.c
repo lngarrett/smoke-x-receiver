@@ -6,6 +6,7 @@
 #include <nvs_flash.h>
 #include "app_improv.h"
 #include "app_mqtt.h"
+#include "app_ota.h"
 #include "app_watchdog.h"
 #include "app_web_ui.h"
 #include "app_wifi.h"
@@ -28,21 +29,25 @@ void debug_task_list() {
 
 void smoke_x_event_handler(void* handler_arg, esp_event_base_t base,
                            int32_t event_id, void* event_data) {
+    const smoke_x_event_data_t* ev = (const smoke_x_event_data_t*)event_data;
+    int slot = ev ? ev->slot : 0;
+
     switch (event_id) {
         case SMOKE_X_EVENT_SYNC:
-            // Do something with the web UI?
             break;
         case SMOKE_X_EVENT_SYNC_SUCCESS:
-            // Do something with the web UI?
+            if (app_mqtt_is_connected()) {
+                app_mqtt_publish_discovery_for(slot);
+            }
             break;
         case SMOKE_X_EVENT_STATE_MSG_RECEIVED:
             if (app_mqtt_is_connected()) {
-                app_mqtt_publish_state();
+                app_mqtt_publish_state_for(slot);
             }
             break;
         case SMOKE_X_EVENT_DISCOVERY_REQUIRED:
             if (app_mqtt_is_connected()) {
-                app_mqtt_publish_discovery();
+                app_mqtt_publish_discovery_for(ev ? ev->slot : -1);
             }
             break;
         default:
@@ -62,6 +67,7 @@ void run_when_disconnected(void* handler_arg, esp_event_base_t base, int32_t id,
 void run_when_ip_addr_obtained(void* handler_arg, esp_event_base_t base,
                                int32_t id, void* event_data) {
     ESP_LOGI(TAG, "IP address obtained");
+    app_ota_confirm_running_app();
     app_mqtt_start();
     esp_event_handler_register(WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED,
                                &run_when_disconnected, NULL);
@@ -90,6 +96,13 @@ void app_main() {
     app_web_ui_start();
     app_improv_start();
     app_watchdog_start();
+
+    /* If running in standalone AP mode (no STA Wi-Fi), confirm the OTA slot
+       so it won't roll back on next reboot. In STA mode, confirmation happens
+       on IP_EVENT_STA_GOT_IP so broken Wi-Fi firmware rolls back safely. */
+    if (app_wifi_is_ap_mode()) {
+        app_ota_confirm_running_app();
+    }
 
 #if CONFIG_HELTEC_OLED
     if (app_display_init() == ESP_OK) {

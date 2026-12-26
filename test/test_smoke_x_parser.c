@@ -59,6 +59,7 @@ static void test_count_commas_empty(void) {
 static void test_parse_x2_real_packet(void) {
     smoke_x_state_t out = {0};
     EXPECT(smoke_x_parser_parse_state(X2_REAL, 2, &out) == 0);
+    EXPECT_STR(out.device_id, "|abCDe");
     EXPECT(out.num_probes == 2);
     EXPECT_STR(out.units, "°F");
     EXPECT(out.new_alarm == true);
@@ -115,6 +116,7 @@ static void test_parse_x4(void) {
         "0,0,";
     smoke_x_state_t out = {0};
     EXPECT(smoke_x_parser_parse_state(raw, 4, &out) == 0);
+    EXPECT_STR(out.device_id, "|abcde");
     EXPECT(out.num_probes == 4);
     EXPECT_FEQ(out.probes[0].temp, 70.0);
     EXPECT_FEQ(out.probes[1].temp, 71.0);
@@ -179,6 +181,23 @@ static void test_units_pointer_is_stable(void) {
     EXPECT(a.units == b.units);
 }
 
+static void test_sanitize_id(void) {
+    char buf[32];
+    EXPECT(smoke_x_parser_sanitize_id("asBrmp", buf, sizeof(buf)) == 6);
+    EXPECT_STR(buf, "asbrmp");
+
+    EXPECT(smoke_x_parser_sanitize_id("|abCDe", buf, sizeof(buf)) == 8);
+    EXPECT_STR(buf, "x7cabcde");
+
+    EXPECT(smoke_x_parser_sanitize_id("a_b-1", buf, sizeof(buf)) == 5);
+    EXPECT_STR(buf, "a_b-1");
+
+    /* Reject invalid inputs and overflow */
+    EXPECT(smoke_x_parser_sanitize_id(NULL, buf, sizeof(buf)) == -1);
+    EXPECT(smoke_x_parser_sanitize_id("", buf, sizeof(buf)) == -1);
+    EXPECT(smoke_x_parser_sanitize_id("|abCDe", buf, 5) == -1);
+}
+
 int main(void) {
     RUN(test_count_commas_x2);
     RUN(test_count_commas_x4);
@@ -194,6 +213,7 @@ int main(void) {
     RUN(test_format_success_rejects_overflow);
     RUN(test_parse_rejects_bad_inputs);
     RUN(test_units_pointer_is_stable);
+    RUN(test_sanitize_id);
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

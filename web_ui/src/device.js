@@ -1,19 +1,20 @@
 // Single shared poll of the device's pairing/reachability status, consumed by
-// both the nav status pill and the Pairing page. Polls fast while unpaired (to
-// catch a pairing quickly) and slowly once paired; skips network requests while
-// the tab is hidden.
+// both the nav status pill and the Pairing page. Polls fast while unpaired or
+// actively pairing, and slowly once steady; skips network requests while hidden.
 import { ref } from "vue"
 import { getJSON } from "./api"
 
 export const loaded = ref(false)
 export const reachable = ref(true)
 export const isPaired = ref(false)
+export const isPairing = ref(false)
 export const deviceModel = ref(null)
 export const deviceId = ref(null)
 export const currentFrequency = ref(null)
+export const activeFrequency = ref(null)
+export const maxDevices = ref(8)
+export const devices = ref([])
 
-// RF/LoRa parameters change rarely, so this is fetched on demand (not polled)
-// and shared between the read-only Pairing display and the Advanced page.
 export const rfParams = ref(null)
 
 export async function loadRfParams() {
@@ -36,9 +37,13 @@ async function poll() {
     try {
       const d = await getJSON("pairing-status")
       isPaired.value = !!d.isPaired
+      isPairing.value = !!d.isPairing
       deviceModel.value = d.deviceModel
       deviceId.value = d.deviceId
       currentFrequency.value = d.currentFrequency
+      activeFrequency.value = d.activeFrequency ?? d.currentFrequency
+      maxDevices.value = d.maxDevices ?? 8
+      devices.value = Array.isArray(d.devices) ? d.devices : []
       reachable.value = true
     } catch (e) {
       reachable.value = false
@@ -46,7 +51,8 @@ async function poll() {
       loaded.value = true
     }
   }
-  timer = setTimeout(poll, isPaired.value ? SLOW_MS : FAST_MS)
+  const fast = !isPaired.value || isPairing.value
+  timer = setTimeout(poll, fast ? FAST_MS : SLOW_MS)
 }
 
 export function startDevicePolling() {
@@ -55,13 +61,22 @@ export function startDevicePolling() {
   poll()
 }
 
-// Called after an unpair command so the pill/page update immediately and the
-// poller resumes its fast cadence to detect the next pairing.
+export function refreshDeviceStatus() {
+  if (!started) {
+    startDevicePolling()
+    return
+  }
+  clearTimeout(timer)
+  poll()
+}
+
 export function markUnpaired() {
   isPaired.value = false
+  isPairing.value = true
   deviceModel.value = null
   deviceId.value = null
   currentFrequency.value = null
+  devices.value = []
   if (started) {
     clearTimeout(timer)
     timer = setTimeout(poll, FAST_MS)

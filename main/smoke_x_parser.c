@@ -1,5 +1,6 @@
 #include "smoke_x_parser.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,27 @@ int smoke_x_parser_format_success(const char *device_id, char *buf,
     return n;
 }
 
+int smoke_x_parser_sanitize_id(const char *device_id, char *buf,
+                               size_t buf_size) {
+    if (!device_id || !device_id[0] || !buf || buf_size < 2) return -1;
+
+    size_t out = 0;
+    for (const unsigned char *p = (const unsigned char *)device_id; *p; p++) {
+        unsigned char c = *p;
+        if (isalnum(c) || c == '-' || c == '_') {
+            if (out + 1 >= buf_size) return -1;
+            buf[out++] = (char)tolower(c);
+        } else {
+            if (out + 3 >= buf_size) return -1;
+            int n = snprintf(buf + out, buf_size - out, "x%02x", c);
+            if (n != 3) return -1;
+            out += 3;
+        }
+    }
+    buf[out] = '\0';
+    return (int)out;
+}
+
 int smoke_x_parser_parse_state(const char *msg, unsigned int num_probes,
                                smoke_x_state_t *out) {
     if (!msg || !out || (num_probes != 2 && num_probes != 4)) return -1;
@@ -82,7 +104,10 @@ int smoke_x_parser_parse_state(const char *msg, unsigned int num_probes,
         if (!t) goto fail;        \
     } while (0)
 
-    NEXT_TOK(tmp);  /* device id (unused) */
+    NEXT_TOK(tmp); /* device id */
+    strncpy(out->device_id, t, SMOKE_X_DEVICE_ID_LEN - 1);
+    out->device_id[SMOKE_X_DEVICE_ID_LEN - 1] = '\0';
+
     NEXT_TOK(NULL); /* unknown (unused) */
 
     NEXT_TOK(NULL);

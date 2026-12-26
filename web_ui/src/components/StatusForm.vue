@@ -4,6 +4,22 @@
       Device unreachable — retrying&hellip;
     </div>
 
+    <div v-if="loaded && deviceList.length > 1" class="unit-tabs" role="tablist">
+      <button
+        v-for="u in deviceList"
+        :key="u.deviceId"
+        type="button"
+        role="tab"
+        class="unit-tab"
+        :class="{ active: u.deviceId === selectedDeviceId }"
+        :aria-selected="u.deviceId === selectedDeviceId"
+        @click="selectDevice(u.deviceId)"
+      >
+        {{ u.name || u.deviceId }}
+        <span class="unit-tab-meta">{{ u.deviceModel }}</span>
+      </button>
+    </div>
+
     <template v-if="loaded && probes.length">
       <h2 class="section-label">Now</h2>
       <div class="probe-cards">
@@ -228,6 +244,8 @@ export default {
     loaded: false,
     error: false,
     stopped: false,
+    rawResponse: null,
+    selectedDeviceId: null,
     data: null,
     chartData: null,
     alarmLinesPlugin,
@@ -241,6 +259,11 @@ export default {
     })(),
   }),
   computed: {
+    deviceList() {
+      return Array.isArray(this.rawResponse?.devices)
+        ? this.rawResponse.devices
+        : []
+    },
     probes() {
       if (!this.data) return []
       return probeKeys(this.data).map((k, i, arr) => {
@@ -412,11 +435,35 @@ export default {
       await this.getData()
       if (!this.stopped) this.timer = setTimeout(this.poll, 30000)
     },
+    selectDevice(deviceId) {
+      this.selectedDeviceId = deviceId
+      const chosen =
+        this.deviceList.find((d) => d.deviceId === deviceId) ||
+        this.deviceList[0] ||
+        this.rawResponse
+      this.data = chosen
+      this.chartData = chosen ? this.convertData(chosen) : null
+    },
     async getData() {
       try {
-        const data = await getJSON("data")
-        this.data = data
-        this.chartData = this.convertData(data)
+        const res = await getJSON("data")
+        this.rawResponse = res
+        const list = Array.isArray(res?.devices) ? res.devices : []
+        if (list.length > 0) {
+          if (
+            !this.selectedDeviceId ||
+            !list.some((d) => d.deviceId === this.selectedDeviceId)
+          ) {
+            this.selectedDeviceId = list[0].deviceId
+          }
+          const chosen =
+            list.find((d) => d.deviceId === this.selectedDeviceId) || list[0]
+          this.data = chosen
+          this.chartData = this.convertData(chosen)
+        } else {
+          this.data = res
+          this.chartData = this.convertData(res)
+        }
         this.error = false
       } catch (error) {
         this.error = true
@@ -441,6 +488,39 @@ export default {
 .banner-error {
   background-color: var(--alarm-high-bg);
   color: var(--alarm-high-fg);
+}
+
+.unit-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5em;
+  max-width: 720px;
+  margin: 0.9em auto 0.2em;
+  padding: 0 1em;
+  box-sizing: border-box;
+}
+.unit-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.42em 0.8em;
+  border-radius: 0.45em;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: Avenir, Helvetica, Arial, sans-serif;
+  font-size: 0.84em;
+  font-weight: bold;
+  cursor: pointer;
+}
+.unit-tab.active {
+  border-color: var(--brand-amber);
+  background: var(--brand-amber);
+  color: #16181d;
+}
+.unit-tab-meta {
+  font-size: 0.8em;
+  opacity: 0.78;
 }
 
 /* Small muted section header ("Now") over the cards, aligned to the 720px

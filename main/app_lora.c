@@ -18,6 +18,8 @@ static const char *TAG = "app_lora";
 static TaskHandle_t xRxTask = NULL;
 static TaskHandle_t xTxTask = NULL;
 static SemaphoreHandle_t xRadioSemaphore = NULL;
+static volatile int s_last_rssi = 0;
+static volatile float s_last_snr = 0.0f;
 
 static app_lora_params_t radio_params = {.tx_power = DEFAULT_TX_POWER,
                                          .frequency = DEFAULT_FREQ,
@@ -103,6 +105,9 @@ static void tx_msg(char *msg) {
         if (!LoRaSend((uint8_t *)msg, len, SX126x_TXMODE_SYNC)) {
             ESP_LOGE(TAG, "Send fail");
         }
+        if (xRxTask) {
+            SetRx(SX126X_RX_TIMEOUT_INF);
+        }
 #else
         lora_send_packet((uint8_t *)msg, len);
         if (xRxTask) {
@@ -119,6 +124,7 @@ static void tx_task(void *pvParameter) {
         app_lora_tx_msg_t *args = (app_lora_tx_msg_t *)pvParameter;
         char msg[PAYLOAD_LEN_MAX];
         strncpy(msg, args->msg, PAYLOAD_LEN_MAX);
+        msg[PAYLOAD_LEN_MAX - 1] = '\0';
         xTaskNotifyGive(args->sending_task);
         uint32_t interval = args->repeat_interval_ms;
 
@@ -148,6 +154,8 @@ static void rx_task(void *pvParameter) {
                 if (msg_len > PAYLOAD_LEN_MAX) msg_len = PAYLOAD_LEN_MAX;
                 buf[msg_len] = 0;
                 GetPacketStatus(&rssi, &snr);
+                s_last_rssi = rssi;
+                s_last_snr = (float)snr;
                 ESP_LOGI(TAG, "Packet received - Size: %d RSSI: %d, SNR: %d",
                          msg_len, rssi, snr);
                 ESP_LOGI(TAG, "%s", buf);
@@ -158,6 +166,8 @@ static void rx_task(void *pvParameter) {
                 msg_len = lora_receive_packet(buf, PAYLOAD_LEN_MAX);
                 int rssi = lora_packet_rssi();
                 float snr = lora_packet_snr();
+                s_last_rssi = rssi;
+                s_last_snr = snr;
                 if (msg_len > PAYLOAD_LEN_MAX) msg_len = PAYLOAD_LEN_MAX;
                 buf[msg_len] = 0;
                 ESP_LOGI(TAG, "Packet received - Size: %d RSSI: %d, SNR: %f",
@@ -175,6 +185,11 @@ static void rx_task(void *pvParameter) {
     }
 }
 
+void app_lora_get_last_rx_signal(int *rssi, float *snr) {
+    if (rssi) *rssi = s_last_rssi;
+    if (snr) *snr = s_last_snr;
+}
+
 int app_lora_start_tx(app_lora_tx_msg_t *args) {
     if (args->repeat_interval_ms > 0) {
         if (!xTxTask) {
@@ -186,13 +201,15 @@ int app_lora_start_tx(app_lora_tx_msg_t *args) {
     }
     // Transmit one message only, don't start new task
     tx_msg(args->msg);
-    xTaskNotifyGive(args->sending_task);
+    if (args->sending_task) {
+        xTaskNotifyGive(args->sending_task);
+    }
     return ESP_OK;
 }
 
 int app_lora_start_rx(void (*cb)(const char *)) {
     if (!xRxTask) {
-        xTaskCreate(&rx_task, "app_lora_rx_task", 3072, cb, 5, &xRxTask);
+        xTaskCreate(&rx_task, "app_lora_rx_task", 4096, cb, 5, &xRxTask);
         return ESP_OK;
     }
     ESP_LOGI(TAG, "app_lora_rx_task already started");
@@ -225,16 +242,48 @@ int app_lora_get_params(app_lora_params_t *out_params) {
     return ESP_FAIL;
 }
 
+int app_lora_set_frequency(uint32_t frequency) {
+    if (!range_check((int)frequency, FREQ_MIN, FREQ_MAX)) {
+        ESP_LOGE(TAG, "invalid frequency %" PRIu32, frequency);
+        return ESP_FAIL;
+    }
+    if (!xRadioSemaphore) {
+        radio_params.frequency = frequency;
+        return ESP_OK;
+    }
+    if (xSemaphoreTake(xRadioSemaphore, portMAX_DELAY)) {
+        if (radio_params.frequency != frequency) {
+            radio_params.frequency = frequency;
+#ifdef CONFIG_SX126x
+            SetStandby(SX126X_STANDBY_RC);
+            SetRfFrequency(frequency);
+            ClearIrqStatus(SX126X_IRQ_ALL);
+            SetRx(SX126X_RX_TIMEOUT_INF);
+#else
+            lora_idle();
+            lora_set_frequency(frequency);
+            lora_receive();
+#endif
+            ESP_LOGD(TAG, "Retuned LoRa to %" PRIu32 " Hz", frequency);
+        }
+        xSemaphoreGive(xRadioSemaphore);
+        return ESP_OK;
+    }
+    return ESP_FAIL;
+}
+
 int app_lora_set_params(app_lora_params_t *in_params,
                         TaskHandle_t calling_task) {
     if (validate_params(in_params) == ESP_OK) {
         if (xSemaphoreTake(xRadioSemaphore, portMAX_DELAY)) {
 #ifdef CONFIG_SX126x
+            SetStandby(SX126X_STANDBY_RC);
             LoRaConfig(radio_params.spreading_factor, radio_params.bandwidth,
                        radio_params.coding_rate, radio_params.preamble_len, 0,
                        radio_params.crc_on, false);
             SetRfFrequency(radio_params.frequency);
-            SetRx(0xFFFFFF);
+            ClearIrqStatus(SX126X_IRQ_ALL);
+            SetRx(SX126X_RX_TIMEOUT_INF);
 #else
             ESP_LOGD(TAG, "Setting radio parameters");
             lora_idle();
@@ -263,6 +312,7 @@ int app_lora_set_params(app_lora_params_t *in_params,
             else {
                 lora_disable_crc();
             }
+            lora_receive();
 #endif
             xSemaphoreGive(xRadioSemaphore);
         }

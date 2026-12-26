@@ -3,6 +3,7 @@ idf_component_register(
          "app_improv.c"
          "app_lora.c"
          "app_mqtt.c"
+         "app_ota.c"
          "app_watchdog.c"
          "app_web_ui.c"
          "app_wifi.c"
@@ -10,8 +11,10 @@ idf_component_register(
          "main.c"
          "smoke_x.c"
          "smoke_x_parser.c"
+         "smoke_x_sched.c"
     INCLUDE_DIRS "."
-    REQUIRES driver
+    REQUIRES app_update
+             driver
              esp_app_format
              esp_event
              esp_http_server

@@ -32,3 +32,14 @@ target_include_directories(test_improv PRIVATE
 )
 
 add_test(NAME improv COMMAND test_improv)
+
+# Test multi-unit LoRa scheduler (no ESP-IDF dependencies)
+add_executable(test_smoke_x_sched
+    test_smoke_x_sched.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main/smoke_x_sched.c
+)
+target_include_directories(test_smoke_x_sched PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../main
+)
+
+add_test(NAME smoke_x_sched COMMAND test_smoke_x_sched)

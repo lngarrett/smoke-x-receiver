@@ -1,6 +1,8 @@
 #ifndef APP_LORA_H
 #define APP_LORA_H
 
+#include <stdbool.h>
+#include <stdint.h>
 #include <sys/types.h>
 #include <freertos/task.h>
 
@@ -67,6 +69,8 @@ int app_lora_stop_rx();
 int app_lora_get_params(app_lora_params_t* out_params);
 int app_lora_set_params(app_lora_params_t* in_params,
                         TaskHandle_t calling_task);
+int app_lora_set_frequency(uint32_t frequency);
+void app_lora_get_last_rx_signal(int* rssi, float* snr);
 int app_lora_init();
 
 #endif

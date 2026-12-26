@@ -24,6 +24,7 @@
 #define SSD1306_PAGES (SSD1306_HEIGHT / 8)
 #define FONT_WIDTH 6
 #define FONT_HEIGHT 8
+#define UNIT_CYCLE_SECONDS 4
 
 static const char *TAG = "app_display";
 static uint8_t framebuffer[SSD1306_WIDTH * SSD1306_PAGES];
@@ -171,51 +172,32 @@ static void format_mqtt_line(char *line, size_t len) {
     }
 }
 
-static void format_lora_line(char *line, size_t len) {
-    smoke_x_config_t config;
-
-    smoke_x_get_config(&config);
-    if (config.frequency == 0) {
-        snprintf(line, len, "LoRa sync pending");
-        return;
-    }
-
-    if (smoke_x_is_configured()) {
-        snprintf(line, len, "LoRa %.1f MHz", config.frequency / 1000000.0);
-    } else {
-        snprintf(line, len, "LoRa sync %.0f MHz", config.frequency / 1000000.0);
-    }
-}
-
-static void format_device_line(char *line, size_t len) {
-    smoke_x_config_t config;
-
-    smoke_x_get_config(&config);
-    if (smoke_x_is_configured() && config.device_id[0] != '\0') {
-        snprintf(line, len, "ID %s", config.device_id);
-        return;
-    }
-
-    snprintf(line, len, "ID unpaired");
-}
-
-static void format_probe_line(char *line, size_t len) {
-    smoke_x_state_t state;
-    smoke_x_config_t config;
-
-    smoke_x_get_state(&state);
-    smoke_x_get_config(&config);
-
-    if (!smoke_x_is_configured() || config.num_probes == 0) {
+static void format_probe_pair(char *line, size_t len,
+                              const smoke_x_device_info_t *info,
+                              unsigned int first_idx) {
+    if (!info->has_data || first_idx >= info->config.num_probes) {
         line[0] = '\0';
         return;
     }
 
-    if (config.num_probes >= 2) {
-        snprintf(line, len, "P1:%.0f P2:%.0f", state.probes[0].temp,
-                 state.probes[1].temp);
+    char a[12], b[12];
+    if (info->state.probes[first_idx].attached) {
+        snprintf(a, sizeof(a), "P%u:%.0f", first_idx + 1,
+                 info->state.probes[first_idx].temp);
     } else {
-        snprintf(line, len, "P1:%.0f", state.probes[0].temp);
+        snprintf(a, sizeof(a), "P%u:--", first_idx + 1);
+    }
+
+    if (first_idx + 1 < info->config.num_probes) {
+        if (info->state.probes[first_idx + 1].attached) {
+            snprintf(b, sizeof(b), "P%u:%.0f", first_idx + 2,
+                     info->state.probes[first_idx + 1].temp);
+        } else {
+            snprintf(b, sizeof(b), "P%u:--", first_idx + 2);
+        }
+        snprintf(line, len, "%s %s", a, b);
+    } else {
+        snprintf(line, len, "%s", a);
     }
 }
 
@@ -227,8 +209,17 @@ static void app_display_refresh() {
         return;
     }
 
+    size_t count = smoke_x_get_device_count();
+    bool pairing = smoke_x_is_pairing();
+    uint32_t active_freq = smoke_x_get_active_frequency();
+
     framebuffer_clear();
-    framebuffer_draw_text(0, y, "Smoke X Rx");
+    if (count > 1) {
+        snprintf(line, sizeof(line), "Smoke X Rx (%zu)", count);
+        framebuffer_draw_text(0, y, line);
+    } else {
+        framebuffer_draw_text(0, y, "Smoke X Rx");
+    }
     y += FONT_HEIGHT;
 
     format_uptime_line(line, sizeof(line));
@@ -243,17 +234,48 @@ static void app_display_refresh() {
     framebuffer_draw_text(0, y, line);
     y += FONT_HEIGHT;
 
-    format_lora_line(line, sizeof(line));
-    framebuffer_draw_text(0, y, line);
-    y += FONT_HEIGHT;
-
-    format_device_line(line, sizeof(line));
-    framebuffer_draw_text(0, y, line);
-    y += FONT_HEIGHT;
-
-    format_probe_line(line, sizeof(line));
-    if (line[0] != '\0') {
+    if (pairing) {
+        snprintf(line, sizeof(line), "Pair %.0f MHz", active_freq / 1000000.0);
         framebuffer_draw_text(0, y, line);
+        y += FONT_HEIGHT;
+        snprintf(line, sizeof(line), "Paired: %zu/%d", count,
+                 SMOKE_X_MAX_DEVICES);
+        framebuffer_draw_text(0, y, line);
+    } else if (count == 0) {
+        snprintf(line, sizeof(line), "LoRa sync %.0f MHz",
+                 active_freq / 1000000.0);
+        framebuffer_draw_text(0, y, line);
+        y += FONT_HEIGHT;
+        framebuffer_draw_text(0, y, "ID unpaired");
+    } else {
+        uint32_t sec = (uint32_t)(esp_timer_get_time() / 1000000ULL);
+        size_t idx = (sec / UNIT_CYCLE_SECONDS) % count;
+        smoke_x_device_info_t info;
+        if (smoke_x_get_device_info(idx, &info) == ESP_OK) {
+            snprintf(line, sizeof(line), "%zu/%zu %.1fM %c", idx + 1, count,
+                     info.config.frequency / 1000000.0,
+                     info.locked ? '*' : '?');
+            framebuffer_draw_text(0, y, line);
+            y += FONT_HEIGHT;
+
+            const char *label = info.config.name[0] ? info.config.name
+                                                    : info.config.device_id;
+            snprintf(line, sizeof(line), "ID %.16s", label);
+            framebuffer_draw_text(0, y, line);
+            y += FONT_HEIGHT;
+
+            format_probe_pair(line, sizeof(line), &info, 0);
+            if (line[0] != '\0') {
+                framebuffer_draw_text(0, y, line);
+                y += FONT_HEIGHT;
+            }
+            if (info.config.num_probes >= 4) {
+                format_probe_pair(line, sizeof(line), &info, 2);
+                if (line[0] != '\0') {
+                    framebuffer_draw_text(0, y, line);
+                }
+            }
+        }
     }
 
     esp_err_t err = framebuffer_flush();
@@ -263,6 +285,7 @@ static void app_display_refresh() {
 }
 
 static void display_task(void *arg) {
+    (void)arg;
     while (true) {
         app_display_refresh();
         vTaskDelay(pdMS_TO_TICKS(1000));

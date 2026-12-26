@@ -1,6 +1,9 @@
 #ifndef APP_MQTT_H
 #define APP_MQTT_H
 
+#include <stdbool.h>
+#include <esp_err.h>
+
 #define APP_MQTT_URI "uri"
 #define APP_MQTT_USERNAME "username"
 #define APP_MQTT_PASSWORD "password"
@@ -45,7 +48,9 @@ void app_mqtt_stop();
 bool app_mqtt_is_connected();
 bool app_mqtt_is_enabled();
 void app_mqtt_publish_discovery();
+void app_mqtt_publish_discovery_for(int slot);
 void app_mqtt_publish_state();
+void app_mqtt_publish_state_for(int slot);
 void app_mqtt_get_params(app_mqtt_params_t*);
 esp_err_t app_mqtt_set_params(app_mqtt_params_t*);
 

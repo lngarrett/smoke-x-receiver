@@ -1,5 +1,7 @@
 #include <inttypes.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <esp_app_desc.h>
 #include <esp_log.h>
 #include <esp_system.h>
@@ -8,11 +10,12 @@
 #include <nvs.h>
 #include "app_mqtt.h"
 #include "smoke_x.h"
+#include "smoke_x_parser.h"
 
 #define NVS_NAMESPACE "mqtt_config"
-#define MQTT_BUF_SIZE 1024
+#define MQTT_BUF_SIZE 1536
 
-#define BOOL_TO_STR(b) b ? "ON" : "OFF"
+#define BOOL_TO_STR(b) ((b) ? "ON" : "OFF")
 
 // Home Assistant specific things
 // https://www.home-assistant.io/docs/mqtt/discovery/
@@ -46,19 +49,59 @@ static app_mqtt_params_t app_mqtt_params = {.uri = NULL,
 static esp_mqtt_client_handle_t client = NULL;
 static bool connected = false;
 static const char *TAG = "app_mqtt";
-static bool discovery_published;
+static bool discovery_published[SMOKE_X_MAX_DEVICES];
 
-#define MQTT_PUBLISH(client, topic, buf)                            \
-    if (esp_mqtt_client_enqueue(client, topic, buf,                 \
-                                strnlen(buf, MQTT_BUF_SIZE), 1, 0,  \
-                                0) == ESP_FAIL) {                   \
-        ESP_LOGE(TAG, "Failed to send message to server: %s", buf); \
+#define MQTT_PUBLISH(client, topic, buf)                                    \
+    if (esp_mqtt_client_enqueue(client, topic, buf,                         \
+                                strnlen(buf, MQTT_BUF_SIZE), 1, 0,          \
+                                0) == ESP_FAIL) {                           \
+        ESP_LOGE(TAG, "Failed to send message to server: %s", buf);         \
     }
+
+static void reset_discovery_flags(void) {
+    memset(discovery_published, 0, sizeof(discovery_published));
+}
 
 static void log_error_if_nonzero(const char *message, int error_code) {
     if (error_code != 0) {
         ESP_LOGE(TAG, "Last error %s: 0x%x", message, error_code);
     }
+}
+
+/* Build per-unit MQTT state topic.
+ * Slot 0 preserves the exact configured state_topic (e.g.
+ * "homeassistant/smoke-x/state") for zero-breakage compatibility with existing
+ * Home Assistant entities and ClickHouse history.
+ * Slots >= 1 publish to "<prefix>/<sanitized_device_id>/state". */
+static void build_unit_state_topic(size_t slot, const char *device_id,
+                                   char *out, size_t out_len) {
+    const char *base = app_mqtt_params.state_topic
+                           ? app_mqtt_params.state_topic
+                           : HASS_MQTT_STATE_TOPIC;
+    if (slot == 0) {
+        strlcpy(out, base, out_len);
+        return;
+    }
+
+    char prefix[96];
+    strlcpy(prefix, base, sizeof(prefix));
+    size_t plen = strlen(prefix);
+    const char *suffix = "/state";
+    size_t slen = strlen(suffix);
+    if (plen > slen && strcmp(prefix + plen - slen, suffix) == 0) {
+        prefix[plen - slen] = '\0';
+    }
+
+    char slug[32];
+    if (smoke_x_parser_sanitize_id(device_id, slug, sizeof(slug)) < 0) {
+        snprintf(slug, sizeof(slug), "unit_%zu", slot + 1);
+    }
+    snprintf(out, out_len, "%s/%s/state", prefix, slug);
+}
+
+static bool event_str_equals(const char *buf, int len, const char *expected) {
+    if (!buf || !expected || len < 0) return false;
+    return strlen(expected) == (size_t)len && strncmp(buf, expected, len) == 0;
 }
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
@@ -73,9 +116,18 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             break;
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG, "MQTT_EVENT_CONNECTED");
-            esp_mqtt_client_subscribe(client, app_mqtt_params.ha_status_topic,
-                                      1);
+            if (app_mqtt_params.ha_status_topic &&
+                app_mqtt_params.ha_status_topic[0]) {
+                esp_mqtt_client_subscribe(client,
+                                          app_mqtt_params.ha_status_topic, 1);
+            }
+            reset_discovery_flags();
             connected = true;
+            if (app_mqtt_params.ha_discovery) {
+                smoke_x_event_data_t ev = {.slot = -1, .device_id = {0}};
+                esp_event_post(SMOKE_X_EVENT, SMOKE_X_EVENT_DISCOVERY_REQUIRED,
+                               &ev, sizeof(ev), pdMS_TO_TICKS(1000));
+            }
             break;
         case MQTT_EVENT_SUBSCRIBED:
             ESP_LOGI(TAG, "MQTT_EVENT_SUBSCRIBED");
@@ -88,15 +140,17 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base,
             ESP_LOGD(TAG, "MQTT_EVENT_PUBLISHED, msg_id=%d", event->msg_id);
             break;
         case MQTT_EVENT_DATA:
-            ESP_LOGD(TAG, "MQTT_EVENT_DATA %s:%s", event->topic, event->data);
-            if (strcmp(event->topic, app_mqtt_params.ha_status_topic)) {
-                if (strcmp(event->data, app_mqtt_params.ha_birth_payload)) {
-                    ESP_LOGI(TAG, "Home Assistant MQTT birth message received");
-                    if (app_mqtt_params.ha_discovery) {
-                        esp_event_post(SMOKE_X_EVENT,
-                                       SMOKE_X_EVENT_DISCOVERY_REQUIRED, NULL,
-                                       0, 1000);
-                    }
+            if (event_str_equals(event->topic, event->topic_len,
+                                 app_mqtt_params.ha_status_topic) &&
+                event_str_equals(event->data, event->data_len,
+                                 app_mqtt_params.ha_birth_payload)) {
+                ESP_LOGI(TAG, "Home Assistant MQTT birth message received");
+                reset_discovery_flags();
+                if (app_mqtt_params.ha_discovery) {
+                    smoke_x_event_data_t ev = {.slot = -1, .device_id = {0}};
+                    esp_event_post(SMOKE_X_EVENT,
+                                   SMOKE_X_EVENT_DISCOVERY_REQUIRED, &ev,
+                                   sizeof(ev), pdMS_TO_TICKS(1000));
                 }
             }
             break;
@@ -299,8 +353,8 @@ static esp_err_t init() {
 
     err = load_config_from_nvs();
 
-    if (!err & app_mqtt_params.enabled) {
-        if (strlen(app_mqtt_params.uri) < 1) {
+    if (!err && app_mqtt_params.enabled) {
+        if (!app_mqtt_params.uri || strlen(app_mqtt_params.uri) < 1) {
             ESP_LOGE(TAG, "MQTT URI field is empty");
             err = 1;
         }
@@ -341,7 +395,7 @@ esp_err_t app_mqtt_start() {
 #endif
 
     err = init();
-    if (!err & app_mqtt_params.enabled) {
+    if (!err && app_mqtt_params.enabled) {
         ESP_LOGI(TAG, "Starting MQTT client");
         err = esp_mqtt_client_start(client);
     }
@@ -362,216 +416,286 @@ void app_mqtt_stop() {
     }
 }
 
-void app_mqtt_publish_discovery() {
-    char buf[MQTT_BUF_SIZE];
-    char topic_str[100];
-    smoke_x_config_t config;
-    smoke_x_get_config(&config);
+static void publish_discovery_slot(size_t slot) {
+    if (!client || !connected || slot >= SMOKE_X_MAX_DEVICES) return;
 
-    ESP_LOGI(TAG, "Sending Home Assistant MQTT Device Discovery");
+    smoke_x_device_info_t info;
+    if (smoke_x_get_device_info(slot, &info) != ESP_OK) return;
+
+    char buf[MQTT_BUF_SIZE];
+    char topic_str[160];
+    char state_topic[128];
+    char slug[32];
+    char id_prefix[48];
+    char ha_dev_name[48];
+    char entity_prefix[48];
+
+    build_unit_state_topic(slot, info.config.device_id, state_topic,
+                           sizeof(state_topic));
+    if (smoke_x_parser_sanitize_id(info.config.device_id, slug, sizeof(slug)) <
+        0) {
+        snprintf(slug, sizeof(slug), "unit_%zu", slot + 1);
+    }
+
+    if (slot == 0) {
+        /* Exact legacy naming so existing HA entities & ClickHouse history stay
+           unbroken. */
+        strlcpy(id_prefix, "smoke-x", sizeof(id_prefix));
+        strlcpy(ha_dev_name, "Smoke X Receiver", sizeof(ha_dev_name));
+        strlcpy(entity_prefix, "Smoke X", sizeof(entity_prefix));
+    } else {
+        snprintf(id_prefix, sizeof(id_prefix), "smoke-x_%s", slug);
+        if (info.config.name[0]) {
+            snprintf(ha_dev_name, sizeof(ha_dev_name), "Smoke X %s",
+                     info.config.name);
+        } else {
+            snprintf(ha_dev_name, sizeof(ha_dev_name), "Smoke X %zu", slot + 1);
+        }
+        strlcpy(entity_prefix, "Smoke X", sizeof(entity_prefix));
+    }
+
+    const char *units = info.state.units ? info.state.units : "°F";
+
+    ESP_LOGI(TAG, "Sending Home Assistant MQTT Discovery for slot %zu (%s)",
+             slot, info.config.device_id);
     cJSON *root = cJSON_CreateObject();
     cJSON *device = cJSON_AddObjectToObject(root, HASS_DEVICE);
-    cJSON_AddStringToObject(device, "name", "Smoke X Receiver");
-    cJSON_AddStringToObject(device, "identifiers", smoke_x_get_device_id());
+    cJSON_AddStringToObject(device, "name", ha_dev_name);
+    cJSON_AddStringToObject(device, "identifiers", info.config.device_id);
     cJSON_AddStringToObject(device, "sw_version",
                             esp_app_get_description()->version);
     cJSON_AddStringToObject(device, "model",
-                            config.num_probes == 2 ? "X2" : "X4");
+                            info.config.num_probes == 2 ? "X2" : "X4");
     cJSON_AddStringToObject(device, "manufacturer", "ThermoWorks");
     cJSON_AddNumberToObject(root, HASS_EXPIRE_AFTER, 120);
     cJSON_AddStringToObject(root, HASS_PAYLOAD_NOT_AVAIL, "offline");
-    cJSON_AddStringToObject(root, HASS_STATE_TOPIC,
-                            app_mqtt_params.state_topic);
+    cJSON_AddStringToObject(root, HASS_STATE_TOPIC, state_topic);
 
+    char uniq_id[72];
+    char entity_name[72];
+    char tpl[64];
+
+    snprintf(uniq_id, sizeof(uniq_id), "%s_billows_target", id_prefix);
+    snprintf(entity_name, sizeof(entity_name), "%s Billows Target Temp",
+             entity_prefix);
     cJSON_AddStringToObject(root, HASS_DEVICE_CLASS, "temperature");
-    cJSON_AddStringToObject(root, HASS_UNIT_OF_MEASUREMENT,
-                            smoke_x_get_units());
-    cJSON_AddStringToObject(root, "uniq_id", "smoke-x_billows_target");
-    cJSON_AddStringToObject(root, HASS_DEVICE_NAME,
-                            "Smoke X Billows Target Temp");
+    cJSON_AddStringToObject(root, HASS_UNIT_OF_MEASUREMENT, units);
+    cJSON_AddStringToObject(root, "uniq_id", uniq_id);
+    cJSON_AddStringToObject(root, HASS_DEVICE_NAME, entity_name);
     cJSON_AddStringToObject(root, HASS_VALUE_TEMPLATE,
                             "{{value_json.billows_target}}");
-    cJSON_PrintPreallocated(root, buf, 512, false);
-    snprintf(topic_str, sizeof(topic_str),
-             "%s/sensor/smoke-x_billows_target/config",
-             app_mqtt_params.ha_base_topic);
+    cJSON_PrintPreallocated(root, buf, sizeof(buf), false);
+    snprintf(topic_str, sizeof(topic_str), "%s/sensor/%s/config",
+             app_mqtt_params.ha_base_topic, uniq_id);
     MQTT_PUBLISH(client, topic_str, buf);
     cJSON_DeleteItemFromObject(root, HASS_DEVICE_CLASS);
     cJSON_DeleteItemFromObject(root, HASS_UNIT_OF_MEASUREMENT);
 
-    char uniq_id[32];
-    char device_name[32];
-    char template[64];
-    for (unsigned int i = 0; i < config.num_probes; i++) {
-        snprintf(uniq_id, sizeof(uniq_id), "smoke-x_probe_%d_temp", i + 1);
-        snprintf(device_name, sizeof(device_name), "Smoke X Probe %d Temp",
+    for (unsigned int i = 0; i < info.config.num_probes; i++) {
+        snprintf(uniq_id, sizeof(uniq_id), "%s_probe_%u_temp", id_prefix,
                  i + 1);
-        snprintf(template, sizeof(template), "{{value_json.probe_%d_temp}}",
-                 i + 1);
+        snprintf(entity_name, sizeof(entity_name), "%s Probe %u Temp",
+                 entity_prefix, i + 1);
+        snprintf(tpl, sizeof(tpl), "{{value_json.probe_%u_temp}}", i + 1);
         cJSON_AddStringToObject(root, HASS_DEVICE_CLASS, "temperature");
-        cJSON_AddStringToObject(root, HASS_UNIT_OF_MEASUREMENT,
-                                smoke_x_get_units());
+        cJSON_AddStringToObject(root, HASS_UNIT_OF_MEASUREMENT, units);
         cJSON_ReplaceItemInObject(root, "uniq_id", cJSON_CreateString(uniq_id));
         cJSON_ReplaceItemInObject(root, HASS_DEVICE_NAME,
-                                  cJSON_CreateString(device_name));
+                                  cJSON_CreateString(entity_name));
         cJSON_ReplaceItemInObject(root, HASS_VALUE_TEMPLATE,
-                                  cJSON_CreateString(template));
-        cJSON_PrintPreallocated(root, buf, 512, false);
+                                  cJSON_CreateString(tpl));
+        cJSON_PrintPreallocated(root, buf, sizeof(buf), false);
         snprintf(topic_str, sizeof(topic_str), "%s/sensor/%s/config",
                  app_mqtt_params.ha_base_topic, uniq_id);
         MQTT_PUBLISH(client, topic_str, buf);
 
-        snprintf(uniq_id, sizeof(uniq_id), "smoke-x_probe_%d_max", i + 1);
-        snprintf(device_name, sizeof(device_name), "Smoke X Probe %d Max",
-                 i + 1);
-        snprintf(template, sizeof(template), "{{value_json.probe_%d_max}}",
-                 i + 1);
+        snprintf(uniq_id, sizeof(uniq_id), "%s_probe_%u_max", id_prefix, i + 1);
+        snprintf(entity_name, sizeof(entity_name), "%s Probe %u Max",
+                 entity_prefix, i + 1);
+        snprintf(tpl, sizeof(tpl), "{{value_json.probe_%u_max}}", i + 1);
         cJSON_ReplaceItemInObject(root, "uniq_id", cJSON_CreateString(uniq_id));
         cJSON_ReplaceItemInObject(root, HASS_DEVICE_NAME,
-                                  cJSON_CreateString(device_name));
+                                  cJSON_CreateString(entity_name));
         cJSON_ReplaceItemInObject(root, HASS_VALUE_TEMPLATE,
-                                  cJSON_CreateString(template));
-        cJSON_PrintPreallocated(root, buf, 512, false);
+                                  cJSON_CreateString(tpl));
+        cJSON_PrintPreallocated(root, buf, sizeof(buf), false);
         snprintf(topic_str, sizeof(topic_str), "%s/sensor/%s/config",
                  app_mqtt_params.ha_base_topic, uniq_id);
         MQTT_PUBLISH(client, topic_str, buf);
 
-        snprintf(uniq_id, sizeof(uniq_id), "smoke-x_probe_%d_min", i + 1);
-        snprintf(device_name, sizeof(device_name), "Smoke X Probe %d Min",
-                 i + 1);
-        snprintf(template, sizeof(template), "{{value_json.probe_%d_min}}",
-                 i + 1);
+        snprintf(uniq_id, sizeof(uniq_id), "%s_probe_%u_min", id_prefix, i + 1);
+        snprintf(entity_name, sizeof(entity_name), "%s Probe %u Min",
+                 entity_prefix, i + 1);
+        snprintf(tpl, sizeof(tpl), "{{value_json.probe_%u_min}}", i + 1);
         cJSON_ReplaceItemInObject(root, "uniq_id", cJSON_CreateString(uniq_id));
         cJSON_ReplaceItemInObject(root, HASS_DEVICE_NAME,
-                                  cJSON_CreateString(device_name));
+                                  cJSON_CreateString(entity_name));
         cJSON_ReplaceItemInObject(root, HASS_VALUE_TEMPLATE,
-                                  cJSON_CreateString(template));
-        cJSON_PrintPreallocated(root, buf, 512, false);
+                                  cJSON_CreateString(tpl));
+        cJSON_PrintPreallocated(root, buf, sizeof(buf), false);
         snprintf(topic_str, sizeof(topic_str), "%s/sensor/%s/config",
                  app_mqtt_params.ha_base_topic, uniq_id);
         MQTT_PUBLISH(client, topic_str, buf);
 
-        snprintf(uniq_id, sizeof(uniq_id), "smoke-x_probe_%d_attached", i + 1);
-        snprintf(device_name, sizeof(device_name), "Smoke X Probe %d Attached",
+        snprintf(uniq_id, sizeof(uniq_id), "%s_probe_%u_attached", id_prefix,
                  i + 1);
-        snprintf(template, sizeof(template), "{{value_json.probe_%d_attached}}",
-                 i + 1);
+        snprintf(entity_name, sizeof(entity_name), "%s Probe %u Attached",
+                 entity_prefix, i + 1);
+        snprintf(tpl, sizeof(tpl), "{{value_json.probe_%u_attached}}", i + 1);
         cJSON_ReplaceItemInObject(root, HASS_DEVICE_CLASS,
                                   cJSON_CreateString("plug"));
         cJSON_DeleteItemFromObject(root, HASS_UNIT_OF_MEASUREMENT);
         cJSON_ReplaceItemInObject(root, "uniq_id", cJSON_CreateString(uniq_id));
         cJSON_ReplaceItemInObject(root, HASS_DEVICE_NAME,
-                                  cJSON_CreateString(device_name));
+                                  cJSON_CreateString(entity_name));
         cJSON_ReplaceItemInObject(root, HASS_VALUE_TEMPLATE,
-                                  cJSON_CreateString(template));
-        cJSON_PrintPreallocated(root, buf, 512, false);
+                                  cJSON_CreateString(tpl));
+        cJSON_PrintPreallocated(root, buf, sizeof(buf), false);
         snprintf(topic_str, sizeof(topic_str), "%s/binary_sensor/%s/config",
                  app_mqtt_params.ha_base_topic, uniq_id);
         MQTT_PUBLISH(client, topic_str, buf);
 
-        snprintf(uniq_id, sizeof(uniq_id), "smoke-x_probe_%d_alarm", i + 1);
-        snprintf(device_name, sizeof(device_name), "Smoke X Probe %d Alarm",
+        snprintf(uniq_id, sizeof(uniq_id), "%s_probe_%u_alarm", id_prefix,
                  i + 1);
-        snprintf(template, sizeof(template), "{{value_json.probe_%d_alarm}}",
-                 i + 1);
+        snprintf(entity_name, sizeof(entity_name), "%s Probe %u Alarm",
+                 entity_prefix, i + 1);
+        snprintf(tpl, sizeof(tpl), "{{value_json.probe_%u_alarm}}", i + 1);
         cJSON_DeleteItemFromObject(root, HASS_DEVICE_CLASS);
         cJSON_ReplaceItemInObject(root, "uniq_id", cJSON_CreateString(uniq_id));
         cJSON_ReplaceItemInObject(root, HASS_DEVICE_NAME,
-                                  cJSON_CreateString(device_name));
+                                  cJSON_CreateString(entity_name));
         cJSON_ReplaceItemInObject(root, HASS_VALUE_TEMPLATE,
-                                  cJSON_CreateString(template));
-        cJSON_PrintPreallocated(root, buf, 512, false);
+                                  cJSON_CreateString(tpl));
+        cJSON_PrintPreallocated(root, buf, sizeof(buf), false);
         snprintf(topic_str, sizeof(topic_str), "%s/binary_sensor/%s/config",
                  app_mqtt_params.ha_base_topic, uniq_id);
         MQTT_PUBLISH(client, topic_str, buf);
     }
 
-    cJSON_ReplaceItemInObject(root, "uniq_id",
-                              cJSON_CreateString("smoke-x_billows_attached"));
+    snprintf(uniq_id, sizeof(uniq_id), "%s_billows_attached", id_prefix);
+    snprintf(entity_name, sizeof(entity_name), "%s Billows Attached",
+             entity_prefix);
+    cJSON_ReplaceItemInObject(root, "uniq_id", cJSON_CreateString(uniq_id));
     cJSON_ReplaceItemInObject(root, HASS_DEVICE_NAME,
-                              cJSON_CreateString("Smoke X Billows Attached"));
+                              cJSON_CreateString(entity_name));
     cJSON_AddStringToObject(root, HASS_DEVICE_CLASS, "plug");
     cJSON_ReplaceItemInObject(
         root, HASS_VALUE_TEMPLATE,
         cJSON_CreateString("{{value_json.billows_attached}}"));
-    cJSON_PrintPreallocated(root, buf, 512, false);
-    snprintf(topic_str, sizeof(topic_str),
-             "%s/binary_sensor/smoke-x_billows_attached/config",
-             app_mqtt_params.ha_base_topic);
+    cJSON_PrintPreallocated(root, buf, sizeof(buf), false);
+    snprintf(topic_str, sizeof(topic_str), "%s/binary_sensor/%s/config",
+             app_mqtt_params.ha_base_topic, uniq_id);
     MQTT_PUBLISH(client, topic_str, buf);
 
-#if APP_DEBUG > 0
-    ESP_LOGD(TAG, "Free Heap: %zu", xPortGetFreeHeapSize());
-    ESP_LOGD(TAG, "Num Records: %u", smoke_x_get_num_records());
-#endif
-
     cJSON_Delete(root);
-    discovery_published = true;
+    discovery_published[slot] = true;
 }
 
-void app_mqtt_publish_state() {
-    char buf[MQTT_BUF_SIZE];
-    smoke_x_state_t state;
-    cJSON *root;
-    char tmp_str[32];
+void app_mqtt_publish_discovery_for(int slot) {
+    if (!app_mqtt_params.ha_discovery || !connected) return;
+    if (slot >= 0) {
+        publish_discovery_slot((size_t)slot);
+        return;
+    }
+    size_t count = smoke_x_get_device_count();
+    for (size_t i = 0; i < count; i++) {
+        publish_discovery_slot(i);
+    }
+}
 
-    if (!discovery_published && app_mqtt_params.ha_discovery) {
-        esp_event_post(SMOKE_X_EVENT, SMOKE_X_EVENT_DISCOVERY_REQUIRED, NULL, 0,
-                       1000);
+void app_mqtt_publish_discovery() { app_mqtt_publish_discovery_for(-1); }
+
+void app_mqtt_publish_state_for(int slot) {
+    if (!client || !connected || slot < 0 || slot >= SMOKE_X_MAX_DEVICES) {
+        return;
     }
 
-    smoke_x_get_state(&state);
-    root = cJSON_CreateObject();
+    smoke_x_device_info_t info;
+    if (smoke_x_get_device_info((size_t)slot, &info) != ESP_OK ||
+        !info.has_data) {
+        return;
+    }
 
-    for (unsigned int i = 0; i < state.num_probes; i++) {
-        snprintf(tmp_str, sizeof(tmp_str), "probe_%d_attached", i + 1);
+    if (!discovery_published[slot] && app_mqtt_params.ha_discovery) {
+        publish_discovery_slot((size_t)slot);
+    }
+
+    char buf[MQTT_BUF_SIZE];
+    char state_topic[128];
+    char tmp_str[32];
+
+    build_unit_state_topic((size_t)slot, info.config.device_id, state_topic,
+                           sizeof(state_topic));
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "device_id", info.config.device_id);
+    cJSON_AddNumberToObject(root, "slot", (double)info.slot);
+    cJSON_AddStringToObject(root, "model",
+                            info.config.num_probes == 2 ? "X2" : "X4");
+    cJSON_AddNumberToObject(root, "num_probes", info.config.num_probes);
+    if (info.config.name[0]) {
+        cJSON_AddStringToObject(root, "unit_name", info.config.name);
+    }
+    cJSON_AddNumberToObject(root, "frequency", info.config.frequency);
+    cJSON_AddNumberToObject(root, "rssi", info.last_rssi);
+
+    const smoke_x_state_t *st = &info.state;
+    for (unsigned int i = 0; i < st->num_probes; i++) {
+        snprintf(tmp_str, sizeof(tmp_str), "probe_%u_attached", i + 1);
         cJSON_AddStringToObject(root, tmp_str,
-                                BOOL_TO_STR(state.probes[i].attached));
-        if (state.probes[i].attached) {
-            snprintf(tmp_str, sizeof(tmp_str), "probe_%d_alarm", i + 1);
+                                BOOL_TO_STR(st->probes[i].attached));
+        if (st->probes[i].attached) {
+            snprintf(tmp_str, sizeof(tmp_str), "probe_%u_alarm", i + 1);
             cJSON_AddStringToObject(root, tmp_str,
-                                    BOOL_TO_STR(state.probes[i].alarm));
+                                    BOOL_TO_STR(st->probes[i].alarm));
 
-            snprintf(tmp_str, sizeof(tmp_str), "probe_%d_temp", i + 1);
-            cJSON_AddNumberToObject(root, tmp_str, state.probes[i].temp);
+            snprintf(tmp_str, sizeof(tmp_str), "probe_%u_temp", i + 1);
+            cJSON_AddNumberToObject(root, tmp_str, st->probes[i].temp);
 
-            snprintf(tmp_str, sizeof(tmp_str), "probe_%d_max", i + 1);
-            cJSON_AddNumberToObject(root, tmp_str, state.probes[i].max_temp);
+            snprintf(tmp_str, sizeof(tmp_str), "probe_%u_max", i + 1);
+            cJSON_AddNumberToObject(root, tmp_str, st->probes[i].max_temp);
 
-            snprintf(tmp_str, sizeof(tmp_str), "probe_%d_min", i + 1);
-            cJSON_AddNumberToObject(root, tmp_str, state.probes[i].min_temp);
+            snprintf(tmp_str, sizeof(tmp_str), "probe_%u_min", i + 1);
+            cJSON_AddNumberToObject(root, tmp_str, st->probes[i].min_temp);
 
-            if ((i == (state.num_probes - 1)) && state.billows_attached) {
+            if ((i == (st->num_probes - 1)) && st->billows_attached) {
                 cJSON_AddNumberToObject(root, "billows_target",
-                                        state.probes[i].billows_target);
-                snprintf(tmp_str, sizeof(tmp_str), "probe_%d_max", i + 1);
+                                        st->probes[i].billows_target);
+                snprintf(tmp_str, sizeof(tmp_str), "probe_%u_max", i + 1);
                 cJSON_ReplaceItemInObject(root, tmp_str,
                                           cJSON_CreateString("offline"));
 
-                snprintf(tmp_str, sizeof(tmp_str), "probe_%d_min", i + 1);
+                snprintf(tmp_str, sizeof(tmp_str), "probe_%u_min", i + 1);
                 cJSON_ReplaceItemInObject(root, tmp_str,
                                           cJSON_CreateString("offline"));
-            } else {
+            } else if (i == (st->num_probes - 1)) {
                 cJSON_AddStringToObject(root, "billows_target", "offline");
             }
         } else {
-            snprintf(tmp_str, sizeof(tmp_str), "probe_%d_alarm", i + 1);
+            snprintf(tmp_str, sizeof(tmp_str), "probe_%u_alarm", i + 1);
             cJSON_AddStringToObject(root, tmp_str, "offline");
 
-            snprintf(tmp_str, sizeof(tmp_str), "probe_%d_temp", i + 1);
+            snprintf(tmp_str, sizeof(tmp_str), "probe_%u_temp", i + 1);
             cJSON_AddStringToObject(root, tmp_str, "offline");
 
-            snprintf(tmp_str, sizeof(tmp_str), "probe_%d_max", i + 1);
+            snprintf(tmp_str, sizeof(tmp_str), "probe_%u_max", i + 1);
             cJSON_AddStringToObject(root, tmp_str, "offline");
 
-            snprintf(tmp_str, sizeof(tmp_str), "probe_%d_min", i + 1);
+            snprintf(tmp_str, sizeof(tmp_str), "probe_%u_min", i + 1);
             cJSON_AddStringToObject(root, tmp_str, "offline");
+
+            if (i == (st->num_probes - 1)) {
+                cJSON_AddStringToObject(root, "billows_target", "offline");
+            }
         }
     }
     cJSON_AddStringToObject(root, "billows_attached",
-                            BOOL_TO_STR(state.billows_attached));
-    cJSON_PrintPreallocated(root, buf, sizeof(buf), false);
-    MQTT_PUBLISH(client, app_mqtt_params.state_topic, buf);
+                            BOOL_TO_STR(st->billows_attached));
+    if (cJSON_PrintPreallocated(root, buf, sizeof(buf), false)) {
+        MQTT_PUBLISH(client, state_topic, buf);
+    } else {
+        ESP_LOGE(TAG, "MQTT state payload exceeded %d bytes", MQTT_BUF_SIZE);
+    }
 
 #if APP_DEBUG > 0
     ESP_LOGD(TAG, "Free Heap: %zu", xPortGetFreeHeapSize());
@@ -580,6 +704,8 @@ void app_mqtt_publish_state() {
 
     cJSON_Delete(root);
 }
+
+void app_mqtt_publish_state() { app_mqtt_publish_state_for(0); }
 
 void app_mqtt_get_params(app_mqtt_params_t *params) {
     memcpy(params, &app_mqtt_params, sizeof(app_mqtt_params_t));
