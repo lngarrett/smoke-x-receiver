@@ -61,10 +61,12 @@ uint32_t smoke_x_get_active_frequency();
 esp_err_t smoke_x_unpair_device(const char *device_id);
 esp_err_t smoke_x_rename_device(const char *device_id, const char *name);
 
-/* Heap-allocated JSON for /data (caller must free()). If device_id is NULL or
-   empty, legacy top-level probe keys mirror slot 0 and a "devices" array lists
-   all paired units. */
-char *smoke_x_get_data_json_alloc(const char *device_id);
+/* Streaming JSON callback for /data (avoids OOM from building huge cJSON trees
+   when multiple units accumulate full 360-sample history ring buffers). */
+typedef esp_err_t (*smoke_x_json_write_fn)(const char *buf, size_t len,
+                                           void *ctx);
+esp_err_t smoke_x_stream_data_json(const char *device_id,
+                                   smoke_x_json_write_fn write_fn, void *ctx);
 
 /* Heap-allocated JSON for /radio-debug (caller must free()). Returns live
    tuner state, unit schedule windows, and recent radio events with seq > since. */

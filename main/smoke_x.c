@@ -1,5 +1,6 @@
 #include <inttypes.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -813,26 +814,100 @@ const char *smoke_x_get_units() {
     return u;
 }
 
-static void populate_unit_json_locked(cJSON *obj, size_t idx, int64_t now_us) {
-    const smoke_x_unit_t *u = &units[idx];
-    const smoke_x_sched_slot_t *sl = &sched.slots[idx];
+typedef struct {
+    smoke_x_json_write_fn write_fn;
+    void *ctx;
+    char buf[1024];
+    size_t len;
+    esp_err_t err;
+} json_stream_t;
 
-    cJSON_AddStringToObject(obj, "deviceId", u->config.device_id);
-    cJSON_AddStringToObject(obj, "deviceModel",
-                            u->config.num_probes == 2 ? "X2" : "X4");
-    cJSON_AddStringToObject(obj, "name", u->config.name);
-    cJSON_AddNumberToObject(obj, "frequency", u->config.frequency);
-    cJSON_AddBoolToObject(obj, "hasData", u->has_data);
-    cJSON_AddBoolToObject(obj, "locked", sl->locked);
-    cJSON_AddNumberToObject(
-        obj, "lastRxAgeMs",
-        sl->last_rx_us > 0 ? (double)((now_us - sl->last_rx_us) / 1000LL)
-                           : -1.0);
-    cJSON_AddNumberToObject(obj, "rssi", u->last_rssi);
-    cJSON_AddNumberToObject(obj, "snr", u->last_snr);
-    cJSON_AddStringToObject(obj, "units",
-                            u->state.units ? u->state.units : "°F");
-    cJSON_AddBoolToObject(obj, SMOKE_X_BILLOWS, u->state.billows_attached);
+static void js_flush(json_stream_t *s) {
+    if (s->err != ESP_OK || s->len == 0) return;
+    s->err = s->write_fn(s->buf, s->len, s->ctx);
+    s->len = 0;
+}
+
+static void js_raw(json_stream_t *s, const char *data, size_t n) {
+    if (s->err != ESP_OK || n == 0) return;
+    while (n > 0) {
+        size_t avail = sizeof(s->buf) - s->len;
+        if (avail == 0) {
+            js_flush(s);
+            if (s->err != ESP_OK) return;
+            avail = sizeof(s->buf);
+        }
+        size_t take = n < avail ? n : avail;
+        memcpy(s->buf + s->len, data, take);
+        s->len += take;
+        data += take;
+        n -= take;
+    }
+}
+
+static void js_puts(json_stream_t *s, const char *str) {
+    js_raw(s, str, strlen(str));
+}
+
+static void js_printf(json_stream_t *s, const char *fmt, ...) {
+    if (s->err != ESP_OK) return;
+    char tmp[128];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(tmp) ? (size_t)n : sizeof(tmp) - 1;
+        js_raw(s, tmp, len);
+    }
+}
+
+static void js_str(json_stream_t *s, const char *str) {
+    js_raw(s, "\"", 1);
+    if (str) {
+        for (const unsigned char *p = (const unsigned char *)str; *p; p++) {
+            unsigned char c = *p;
+            if (c == '"' || c == '\\') {
+                char esc[2] = {'\\', (char)c};
+                js_raw(s, esc, 2);
+            } else if (c < 0x20) {
+                js_printf(s, "\\u%04x", c);
+            } else {
+                js_raw(s, (const char *)p, 1);
+            }
+        }
+    }
+    js_raw(s, "\"", 1);
+}
+
+typedef struct {
+    smoke_x_unit_t unit;
+    bool locked;
+    int64_t last_rx_age_ms;
+} unit_data_snap_t;
+
+static void stream_unit_fields(json_stream_t *s, const unit_data_snap_t *snap,
+                               bool *first_field) {
+    const smoke_x_unit_t *u = &snap->unit;
+    if (!*first_field) js_raw(s, ",", 1);
+    *first_field = false;
+
+    js_puts(s, "\"deviceId\":");
+    js_str(s, u->config.device_id);
+    js_puts(s, ",\"deviceModel\":");
+    js_str(s, u->config.num_probes == 2 ? "X2" : "X4");
+    js_puts(s, ",\"name\":");
+    js_str(s, u->config.name);
+    js_printf(s, ",\"frequency\":%" PRIu32, u->config.frequency);
+    js_printf(s, ",\"hasData\":%s", u->has_data ? "true" : "false");
+    js_printf(s, ",\"locked\":%s", snap->locked ? "true" : "false");
+    js_printf(s, ",\"lastRxAgeMs\":%" PRId64, snap->last_rx_age_ms);
+    js_printf(s, ",\"rssi\":%d", u->last_rssi);
+    js_printf(s, ",\"snr\":%.1f", (double)u->last_snr);
+    js_puts(s, ",\"units\":");
+    js_str(s, u->state.units ? u->state.units : "°F");
+    js_printf(s, ",\"" SMOKE_X_BILLOWS "\":%s",
+              u->state.billows_attached ? "true" : "false");
 
     if (!u->has_data) {
         return;
@@ -842,64 +917,97 @@ static void populate_unit_json_locked(cJSON *obj, size_t idx, int64_t now_us) {
         (u->hist_count < MAX_HISTORY_RECORDS) ? 0 : u->hist_head;
 
     for (unsigned int i = 0; i < u->config.num_probes && i < 4; i++) {
-        cJSON *p = cJSON_AddObjectToObject(obj, probe_names[i]);
-        cJSON_AddBoolToObject(p, "attached", u->state.probes[i].attached);
+        js_printf(s, ",\"%s\":{\"attached\":%s,\"" SMOKE_X_CURRENT_TEMP "\":",
+                  probe_names[i], u->state.probes[i].attached ? "true" : "false");
         if (u->state.probes[i].attached) {
-            cJSON_AddNumberToObject(p, SMOKE_X_CURRENT_TEMP,
-                                    u->state.probes[i].temp);
+            js_printf(s, "%.1f", (double)u->state.probes[i].temp);
         } else {
-            cJSON_AddNullToObject(p, SMOKE_X_CURRENT_TEMP);
+            js_puts(s, "null");
         }
-        cJSON_AddNumberToObject(p, SMOKE_X_ALARM_MAX,
-                                u->state.probes[i].max_temp);
-        cJSON_AddNumberToObject(p, SMOKE_X_ALARM_MIN,
-                                u->state.probes[i].min_temp);
+        js_printf(s, ",\"" SMOKE_X_ALARM_MAX "\":%.1f,\"" SMOKE_X_ALARM_MIN
+                     "\":%.1f,\"" SMOKE_X_HISTORY "\":[",
+                  (double)u->state.probes[i].max_temp,
+                  (double)u->state.probes[i].min_temp);
 
-        cJSON *hist = cJSON_AddArrayToObject(p, SMOKE_X_HISTORY);
         for (uint16_t k = 0; k < u->hist_count; k++) {
             uint16_t pos = (uint16_t)((start + k) % MAX_HISTORY_RECORDS);
             int16_t raw = u->history[i][pos];
+            if (k > 0) js_raw(s, ",", 1);
             if (raw == HISTORY_TEMP_DETACHED) {
-                cJSON_AddItemToArray(hist, cJSON_CreateNull());
+                js_puts(s, "null");
             } else {
-                cJSON_AddItemToArray(hist, cJSON_CreateNumber(raw / 10.0));
+                int whole = raw / 10;
+                int frac = abs(raw % 10);
+                if (raw < 0 && whole == 0) {
+                    js_printf(s, "-0.%d", frac);
+                } else {
+                    js_printf(s, "%d.%d", whole, frac);
+                }
             }
         }
+        js_puts(s, "]}");
     }
 }
 
-char *smoke_x_get_data_json_alloc(const char *device_id) {
-    cJSON *root = cJSON_CreateObject();
-    if (!root) return NULL;
+static bool copy_unit_snap(size_t idx, int64_t now_us, unit_data_snap_t *out) {
+    bool ok = false;
+    xSemaphoreTake(xSmokeXMutex, portMAX_DELAY);
+    if (idx < unit_count) {
+        out->unit = units[idx];
+        out->locked = sched.slots[idx].locked;
+        out->last_rx_age_ms =
+            sched.slots[idx].last_rx_us > 0
+                ? (now_us - sched.slots[idx].last_rx_us) / 1000LL
+                : -1;
+        ok = true;
+    }
+    xSemaphoreGive(xSmokeXMutex);
+    return ok;
+}
+
+esp_err_t smoke_x_stream_data_json(const char *device_id,
+                                   smoke_x_json_write_fn write_fn, void *ctx) {
+    if (!write_fn) return ESP_ERR_INVALID_ARG;
+
+    unit_data_snap_t *snap = malloc(sizeof(unit_data_snap_t));
+    if (!snap) return ESP_ERR_NO_MEM;
 
     int64_t now_us = esp_timer_get_time();
     xSemaphoreTake(xSmokeXMutex, portMAX_DELAY);
-
+    size_t count = unit_count;
     int primary = -1;
     if (device_id && device_id[0]) {
         primary = find_unit_locked(device_id);
-    } else if (unit_count > 0) {
+    } else if (count > 0) {
         primary = 0;
     }
-
-    /* Populate legacy top-level probe_1..probe_4 keys for the primary/selected
-       device so single-device clients continue working seamlessly. */
-    if (primary >= 0) {
-        populate_unit_json_locked(root, (size_t)primary, now_us);
-    }
-
-    cJSON *devices = cJSON_AddArrayToObject(root, "devices");
-    for (size_t i = 0; i < unit_count; i++) {
-        cJSON *entry = cJSON_CreateObject();
-        populate_unit_json_locked(entry, i, now_us);
-        cJSON_AddItemToArray(devices, entry);
-    }
-
     xSemaphoreGive(xSmokeXMutex);
 
-    char *out = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    return out;
+    json_stream_t s = {.write_fn = write_fn, .ctx = ctx, .len = 0, .err = ESP_OK};
+    bool first_field = true;
+    js_raw(&s, "{", 1);
+
+    if (primary >= 0 && copy_unit_snap((size_t)primary, now_us, snap)) {
+        stream_unit_fields(&s, snap, &first_field);
+    }
+
+    if (!first_field) js_raw(&s, ",", 1);
+    js_puts(&s, "\"devices\":[");
+    bool first_dev = true;
+    for (size_t i = 0; i < count && s.err == ESP_OK; i++) {
+        if (!copy_unit_snap(i, now_us, snap)) continue;
+        if (!first_dev) js_raw(&s, ",", 1);
+        first_dev = false;
+        js_raw(&s, "{", 1);
+        bool dev_first = true;
+        stream_unit_fields(&s, snap, &dev_first);
+        js_raw(&s, "}", 1);
+    }
+    js_puts(&s, "]}");
+    js_flush(&s);
+
+    free(snap);
+    return s.err;
 }
 
 char *smoke_x_get_radio_debug_json_alloc(uint32_t since_seq) {

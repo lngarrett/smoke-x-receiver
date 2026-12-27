@@ -304,7 +304,13 @@ static esp_err_t pairing_status_get_handler(httpd_req_t *req) {
     return ESP_FAIL;
 }
 
-/* Handler for getting data/history status */
+static esp_err_t data_stream_chunk(const char *buf, size_t len, void *ctx) {
+    httpd_req_t *req = (httpd_req_t *)ctx;
+    return httpd_resp_send_chunk(req, buf, (ssize_t)len);
+}
+
+/* Handler for getting data/history status (streamed in small chunks to avoid
+   OOM when multiple units accumulate full 360-sample history buffers). */
 static esp_err_t data_get_handler(httpd_req_t *req) {
     char query[64] = {0};
     char dev_id[SMOKE_X_DEVICE_ID_LEN] = {0};
@@ -312,16 +318,17 @@ static esp_err_t data_get_handler(httpd_req_t *req) {
         httpd_query_key_value(query, "deviceId", dev_id, sizeof(dev_id));
     }
 
-    char *json_str = smoke_x_get_data_json_alloc(dev_id[0] ? dev_id : NULL);
-    if (json_str) {
-        httpd_resp_set_type(req, "application/json");
-        httpd_resp_sendstr(req, json_str);
-        free(json_str);
-        return ESP_OK;
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = smoke_x_stream_data_json(dev_id[0] ? dev_id : NULL,
+                                             data_stream_chunk, req);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed streaming /data JSON: %s", esp_err_to_name(err));
+        httpd_resp_send_chunk(req, NULL, 0);
+        return ESP_FAIL;
     }
-    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
-                        "Unable to generate history");
-    return ESP_FAIL;
+    httpd_resp_send_chunk(req, NULL, 0);
+    return ESP_OK;
 }
 
 /* Handler for live radio tuner / packet debug telemetry */
